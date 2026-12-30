@@ -53,7 +53,7 @@ def test_stdio_handshake_uses_mechdog_server_name() -> None:
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
                     tools = {tool.name for tool in (await session.list_tools()).tools}
-                    return init.serverInfo.name, tools
+                    return init.model_dump(by_alias=True)["serverInfo"]["name"], tools
 
     server_name, tools = asyncio.run(handshake())
     assert server_name == "MCP_FreeCAD_MechDog"
