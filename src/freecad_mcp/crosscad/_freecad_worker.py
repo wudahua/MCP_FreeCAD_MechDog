@@ -1102,8 +1102,729 @@ def _combine_si(components: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _extract_local_features(shape: Part.Shape) -> dict[str, Any]:
+    """Extract cylindrical hole invariants and body count from a solid shape."""
+    solids = list(shape.Solids) if hasattr(shape, "Solids") else ([shape] if not shape.isNull() else [])
+    holes: list[dict[str, Any]] = []
+    for face in shape.Faces:
+        if "cylinder" not in type(face.Surface).__name__.lower():
+            continue
+        # Only inner cylindrical walls (holes) or report all cylinders with normal/bounds
+        u0, u1, v0, v1 = face.ParameterRange
+        rad = float(face.Surface.Radius)
+        ax = face.Surface.Axis
+        com = face.CenterOfMass
+        depth = abs(v1 - v0)
+        holes.append({
+            "radius_m": rad * 1e-3,
+            "diameter_m": rad * 2.0 * 1e-3,
+            "depth_m": depth * 1e-3,
+            "axis": [float(ax.x), float(ax.y), float(ax.z)],
+            "centroid_m": [float(com.x) * 1e-3, float(com.y) * 1e-3, float(com.z) * 1e-3],
+            "area_m2": float(face.Area) * 1e-6,
+        })
+    return {
+        "body_count": len(solids),
+        "cylindrical_faces": holes,
+    }
+
+
+def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build simple planar sketch + Pad/Pocket chains as native PartDesign features."""
+    import Sketcher
+
+    nodes = graph.get("nodes") or []
+    if len(nodes) < 2:
+        return None
+    allowed_types = {"sketch", "extrude"}
+    if not all(isinstance(n, dict) and n.get("type") in allowed_types for n in nodes):
+        return None
+    if not all(isinstance(n.get("frame"), dict) for n in nodes if n["type"] == "sketch"):
+        return None
+    # Restrict to XY front-plane canonical sketches with single rectangle or circle
+    for n in nodes:
+        if n["type"] == "sketch":
+            prof = n.get("profile") or []
+            if len(prof) != 1 or prof[0].get("kind") not in ("rectangle", "circle"):
+                return None
+            f = n["frame"]
+            if tuple(round(float(x), 6) for x in f.get("xdir", [])) != (1.0, 0.0, 0.0):
+                return None
+            if tuple(round(float(x), 6) for x in f.get("ydir", [])) != (0.0, 1.0, 0.0):
+                return None
+            if abs(float(f.get("origin", [0, 0, 0])[2])) > 1e-6:
+                return None
+        elif n["type"] == "extrude":
+            end_c = str(n.get("end") or n.get("end_condition") or "blind")
+            if end_c not in ("blind", "through_all"):
+                return None
+    # First extrude must be boss
+    ext_nodes = [n for n in nodes if n["type"] == "extrude"]
+    if not ext_nodes or ext_nodes[0].get("operation") != "boss":
+        return None
+
+    sk_map = {str(n["id"]): n for n in nodes if n["type"] == "sketch"}
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    notes: list[dict[str, Any]] = []
+    for n in ext_nodes:
+        sk_id = str(n["sketch"])
+        sk_node = sk_map[sk_id]
+        prim = sk_node["profile"][0]
+        sk = body.newObject("Sketcher::SketchObject", sk_id)
+        sk.AttachmentSupport = [(doc.getObject("XY_Plane"), "")]
+        sk.MapMode = "FlatFace"
+        cx = float(prim.get("cx", 0.0)) * M_TO_MM
+        cy = float(prim.get("cy", 0.0)) * M_TO_MM
+        if prim["kind"] == "rectangle":
+            hw = float(prim["width"]) * 0.5 * M_TO_MM
+            hh = float(prim["height"]) * 0.5 * M_TO_MM
+            pts = [
+                App.Vector(cx - hw, cy - hh, 0),
+                App.Vector(cx + hw, cy - hh, 0),
+                App.Vector(cx + hw, cy + hh, 0),
+                App.Vector(cx - hw, cy + hh, 0),
+            ]
+            for i in range(4):
+                sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+            for i in range(4):
+                sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+            sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
+            sk.addConstraint(Sketcher.Constraint("Vertical", 1))
+            sk.addConstraint(Sketcher.Constraint("Horizontal", 2))
+            sk.addConstraint(Sketcher.Constraint("Vertical", 3))
+            cw = sk.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, hw * 2.0))
+            sk.renameConstraint(cw, f"{sk_id}__width")
+            ch = sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, hh * 2.0))
+            sk.renameConstraint(ch, f"{sk_id}__height")
+            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+            else:
+                sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, cx - hw))
+                sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 1, cy - hh))
+        else:
+            if "diameter" in prim:
+                diam_mm = float(prim["diameter"]) * M_TO_MM
+            else:
+                diam_mm = float(prim["radius"]) * 2.0 * M_TO_MM
+            sk.addGeometry(Part.Circle(App.Vector(cx, cy, 0), App.Vector(0, 0, 1), diam_mm * 0.5), False)
+            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                sk.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+            else:
+                sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, cx))
+                sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, cy))
+            cd = sk.addConstraint(Sketcher.Constraint("Diameter", 0, diam_mm))
+            sk.renameConstraint(cd, f"{sk_id}__diameter")
+
+        op = str(n.get("operation", "boss"))
+        end_c = str(n.get("end") or n.get("end_condition") or "blind")
+        rev = bool(n.get("reversed", False))
+        nid = str(n["id"])
+        if op == "boss":
+            pad = body.newObject("PartDesign::Pad", nid)
+            pad.Profile = sk
+            pad.Length = float(n["depth"]) * M_TO_MM
+            pad.Reversed = rev
+        else:
+            pkt = body.newObject("PartDesign::Pocket", nid)
+            pkt.Profile = sk
+            # Sketch on XY_Plane with cut going +Z requires Reversed=True on PartDesign::Pocket
+            pkt.Reversed = not rev
+            if end_c == "through_all":
+                pkt.Type = "ThroughAll"
+            else:
+                pkt.Type = "Length"
+                pkt.Length = float(n["depth"]) * M_TO_MM
+        notes.append({"node_id": nid, "kind": "parametric_partdesign", "operation": op, "end": end_c})
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "partdesign"
+    doc.Meta = meta
+    return body.Name, notes
+
+
+def _circle_from_3pts_2d(
+    x1: float, y1: float, xm: float, ym: float, x2: float, y2: float
+) -> tuple[float, float, float, float, float]:
+    """Return ``(cx, cy, r, a1, a2)`` for a 2D circular arc through 3 points."""
+    ax, ay = x1, y1
+    bx, by = xm, ym
+    cx, cy = x2, y2
+    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(d) < 1e-12:
+        raise ValueError("Collinear 3-point arc")
+    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
+    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    a1 = math.atan2(ay - uy, ax - ux)
+    a2 = math.atan2(cy - uy, cx - ux)
+    return ux, uy, r, a1, a2
+
+
+def _try_build_parametric_assoc_sweep(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build associative driving_radius arc sweep + thicken(both) + attached hole cut."""
+    import Sketcher
+
+    nodes = graph.get("nodes") or []
+    expected_types = ["sketch", "sketch", "surface_sweep", "thicken", "sketch", "extrude"]
+    if [n.get("type") for n in nodes] != expected_types:
+        return None
+    sk_path_n, sk_sec_n, sweep_n, thk_n, sk_hole_n, cut_n = nodes
+    p_prof = sk_path_n.get("profile") or []
+    s_prof = sk_sec_n.get("profile") or []
+    h_prof = sk_hole_n.get("profile") or []
+    if len(p_prof) != 1 or p_prof[0].get("kind") != "arc_3point" or not p_prof[0].get("driving_radius"):
+        return None
+    if len(s_prof) != 1 or s_prof[0].get("kind") != "arc_3point":
+        return None
+    if len(h_prof) != 1 or h_prof[0].get("kind") != "circle":
+        return None
+    if thk_n.get("side") != "both" or cut_n.get("operation") != "cut":
+        return None
+    h_attach = (sk_hole_n.get("ref") or {}).get("attach") or {}
+    if h_attach.get("kind") != "point_on_curve":
+        return None
+
+    # Path sketch (XY plane) with driving radius constraint
+    ap = p_prof[0]
+    ux, uy, r_m, a1, a2 = _circle_from_3pts_2d(
+        float(ap["x1"]), float(ap["y1"]), float(ap["xm"]), float(ap["ym"]), float(ap["x2"]), float(ap["y2"])
+    )
+    if abs(ux) > 1e-6 or abs(uy) > 1e-6:
+        return None
+    r_mm = r_m * M_TO_MM
+    if a2 < a1:
+        a1, a2 = a2, a1
+
+    sk_path_id = str(sk_path_n["id"])
+    sk_path = doc.addObject("Sketcher::SketchObject", sk_path_id)
+    arc = Part.ArcOfCircle(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), r_mm), a1, a2)
+    sk_path.addGeometry(arc, False)
+    sk_path.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+    if abs(a1) < 1e-5:
+        sk_path.addConstraint(Sketcher.Constraint("PointOnObject", 0, 1, -1))
+    else:
+        l_start = sk_path.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(r_mm * math.cos(a1), r_mm * math.sin(a1), 0)), True)
+        sk_path.addConstraint(Sketcher.Constraint("Coincident", l_start, 1, -1, 1))
+        sk_path.addConstraint(Sketcher.Constraint("Coincident", l_start, 2, 0, 1))
+        sk_path.addConstraint(Sketcher.Constraint("Angle", -1, 1, l_start, 1, a1))
+    l_end = sk_path.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(r_mm * math.cos(a2), r_mm * math.sin(a2), 0)), True)
+    sk_path.addConstraint(Sketcher.Constraint("Coincident", l_end, 1, -1, 1))
+    sk_path.addConstraint(Sketcher.Constraint("Coincident", l_end, 2, 0, 2))
+    sk_path.addConstraint(Sketcher.Constraint("Angle", -1, 1, l_end, 1, a2))
+    cr = sk_path.addConstraint(Sketcher.Constraint("Radius", 0, r_mm))
+    sk_path.renameConstraint(cr, f"{sk_path_id}__arc_radius")
+    doc.recompute()
+
+    # Section sketch attached NormalToEdge at start
+    sk_sec_id = str(sk_sec_n["id"])
+    sk_sec = doc.addObject("Sketcher::SketchObject", sk_sec_id)
+    sk_sec.AttachmentSupport = [(sk_path, "Edge1")]
+    sk_sec.MapMode = "NormalToEdge"
+    sk_sec.MapPathParameter = 0.0
+    doc.recompute()
+    origin_mm, xdir, ydir, _ = _sketch_frame(sk_sec_n)
+    sp = s_prof[0]
+    wp1 = _local_to_world_mm(float(sp["x1"]), float(sp["y1"]), origin_mm, xdir, ydir)
+    wpm = _local_to_world_mm(float(sp["xm"]), float(sp["ym"]), origin_mm, xdir, ydir)
+    wp2 = _local_to_world_mm(float(sp["x2"]), float(sp["y2"]), origin_mm, xdir, ydir)
+    inv = sk_sec.Placement.inverse()
+    sk_sec.addGeometry(Part.Arc(inv.multVec(wp1), inv.multVec(wpm), inv.multVec(wp2)), False)
+    doc.recompute()
+
+    # Surface sweep
+    sw_id = str(sweep_n["id"])
+    sw = doc.addObject("Part::Sweep", sw_id)
+    sw.Sections = [sk_sec]
+    sw.Spine = (sk_path, ["Edge1"])
+    sw.Solid = False
+    sw.Frenet = False
+    doc.recompute()
+
+    # Seamless thicken(side="both") = offset(-T) -> offset(+2T, fill=True)
+    t_mm = float(thk_n["thickness"]) * M_TO_MM
+    thk_id = str(thk_n["id"])
+    th1 = doc.addObject("Part::Offset", f"{thk_id}_neg")
+    th1.Source = sw
+    th1.Value = -t_mm
+    th1.Fill = False
+    th2 = doc.addObject("Part::Offset", thk_id)
+    th2.Source = th1
+    th2.Value = 2.0 * t_mm
+    th2.Fill = True
+    th2.setExpression("Value", f"-2 * {th1.Name}.Value")
+    doc.recompute()
+
+    # Attached hole cut sketch via FrenetTB so local Z points radially outward
+    at_val = h_attach.get("at", 0.5)
+    param = 0.0 if at_val == "start" else (1.0 if at_val == "end" else float(at_val))
+    normal_offset_mm = float(h_attach.get("normal_offset", 0.0) or 0.0) * M_TO_MM
+    sk_hole_id = str(sk_hole_n["id"])
+    sk_hole = doc.addObject("Sketcher::SketchObject", sk_hole_id)
+    sk_hole.AttachmentSupport = [(sk_path, "Edge1")]
+    sk_hole.MapMode = "FrenetTB"
+    sk_hole.MapPathParameter = param
+    doc.recompute()
+    z_tb = sk_hole.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+    ang_mid = a1 + param * (a2 - a1)
+    r_vec = App.Vector(math.cos(ang_mid), math.sin(ang_mid), 0)
+    sign = 1.0 if z_tb.dot(r_vec) > 0 else -1.0
+    sk_hole.AttachmentOffset = App.Placement(App.Vector(0, 0, sign * normal_offset_mm), App.Rotation())
+    hp = h_prof[0]
+    diam_mm = float(hp["diameter"]) * M_TO_MM if "diameter" in hp else float(hp["radius"]) * 2.0 * M_TO_MM
+    sk_hole.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), diam_mm * 0.5), False)
+    sk_hole.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+    cd = sk_hole.addConstraint(Sketcher.Constraint("Diameter", 0, diam_mm))
+    sk_hole.renameConstraint(cd, f"{sk_hole_id}__diameter")
+    doc.recompute()
+
+    cut_depth_mm = float(cut_n.get("depth", 0.024)) * M_TO_MM
+    cut_id = str(cut_n["id"])
+    ext = doc.addObject("Part::Extrusion", f"{cut_id}_tool")
+    ext.Base = sk_hole
+    ext.DirMode = "Normal"
+    ext.LengthFwd = cut_depth_mm if sign < 0 else 0.0
+    ext.LengthRev = cut_depth_mm if sign > 0 else 0.0
+    ext.Solid = True
+
+    cut_obj = doc.addObject("Part::Cut", cut_id)
+    cut_obj.Base = th2
+    cut_obj.Tool = ext
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = cut_obj.Name
+    meta["crosscad_parametric_mode"] = "assoc_sweep"
+    meta["crosscad_sweep_object"] = sw.Name
+    meta["crosscad_path_sketch"] = sk_path.Name
+    meta["crosscad_hole_sketch"] = sk_hole.Name
+    doc.Meta = meta
+    notes = [
+        {"node_id": sk_path_id, "kind": "driving_radius_sketch", "constraint": f"{sk_path_id}__arc_radius"},
+        {"node_id": sk_sec_id, "kind": "attached_sketch", "map_mode": "NormalToEdge", "param": 0.0},
+        {"node_id": sk_hole_id, "kind": "attached_sketch", "map_mode": "FrenetTB", "param": param},
+    ]
+    return cut_obj.Name, notes
+
+
+def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
+    params: list[dict[str, Any]] = []
+    for obj in doc.Objects:
+        tid = getattr(obj, "TypeId", "")
+        if tid == "Sketcher::SketchObject":
+            for idx, c in enumerate(obj.Constraints):
+                name = c.Name
+                if not name:
+                    continue
+                if c.Type in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter"):
+                    val_mm = float(obj.getDatum(name).Value)
+                    short = name.split("__", 1)[1] if "__" in name else name
+                    params.append({
+                        "canonical": f"{obj.Name}.{short}",
+                        "object_name": obj.Name,
+                        "kind": "sketch_constraint",
+                        "constraint_name": name,
+                        "constraint_type": c.Type,
+                        "value_mm": val_mm,
+                        "value_m": val_mm * 1e-3,
+                    })
+        elif tid in ("PartDesign::Pad", "PartDesign::Pocket"):
+            if tid == "PartDesign::Pocket" and str(obj.Type) == "ThroughAll":
+                continue
+            val_mm = float(obj.Length.Value)
+            params.append({
+                "canonical": f"{obj.Name}.depth",
+                "object_name": obj.Name,
+                "kind": "feature_length",
+                "property": "Length",
+                "value_mm": val_mm,
+                "value_m": val_mm * 1e-3,
+            })
+        elif tid == "Part::Offset":
+            # Only expose negative seed offset when paired expression drives thickness
+            if obj.Name.endswith("_neg"):
+                val_mm = abs(float(obj.Value))
+                parent_id = obj.Name[:-4]
+                params.append({
+                    "canonical": f"{parent_id}.thickness",
+                    "object_name": obj.Name,
+                    "kind": "offset_half_thickness",
+                    "property": "Value",
+                    "value_mm": val_mm,
+                    "value_m": val_mm * 1e-3,
+                })
+    return params
+
+
+def _match_editable_param(params: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    q = query.strip()
+    exact = [p for p in params if p["canonical"] == q or p.get("constraint_name") == q]
+    if exact:
+        return exact
+    prop_match = [
+        p for p in params
+        if p.get("property") == q or p["canonical"].endswith(f".{q}") or p.get("object_name") == q
+    ]
+    return prop_match
+
+
+def _run_inspect_params(job: dict[str, Any]) -> None:
+    fcstd_path = str(job["fcstd_path"])
+    out_result = Path(job["out_result"])
+    out_result.parent.mkdir(parents=True, exist_ok=True)
+    doc = App.openDocument(fcstd_path)
+    try:
+        params = _collect_editable_params(doc)
+        payload = {
+            "ok": True,
+            "fcstd_path": fcstd_path,
+            "parametric_mode": doc.Meta.get("crosscad_parametric_mode", "brep"),
+            "parameter_count": len(params),
+            "parameters": params,
+            "freecad_version": ".".join(App.Version()[:3]),
+            "occt_version": Part.OCC_VERSION,
+        }
+        out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    finally:
+        App.closeDocument(doc.Name)
+
+
+def _run_l4_edit(job: dict[str, Any]) -> None:
+    fcstd_path = str(job["fcstd_path"])
+    out_fcstd = str(job["out_fcstd"])
+    out_result = Path(job["out_result"])
+    query = str(job["parameter"])
+    requested_m = float(job["requested_value_m"])
+    expected_before_m = job.get("expected_before_m")
+    Path(out_fcstd).parent.mkdir(parents=True, exist_ok=True)
+    out_result.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = App.openDocument(fcstd_path)
+    try:
+        res_name = doc.Meta.get("crosscad_result_object") or "Result"
+        sweep_name = doc.Meta.get("crosscad_sweep_object")
+        res_obj = doc.getObject(res_name)
+        vol_before = float(res_obj.Shape.Volume) * 1e-9 if res_obj and not res_obj.Shape.isNull() else None
+
+        params = _collect_editable_params(doc)
+        matches = _match_editable_param(params, query)
+        if len(matches) == 0:
+            payload = {
+                "ok": False,
+                "write_called": False,
+                "candidate_count": 0,
+                "unresolved_reason": "NotFound",
+                "previous_file_preserved": True,
+                "saved_reloaded": False,
+                "fcstd_path": fcstd_path,
+                "available_parameters": [p["canonical"] for p in params],
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+        if len(matches) > 1:
+            payload = {
+                "ok": False,
+                "write_called": False,
+                "candidate_count": len(matches),
+                "unresolved_reason": "MultipleCandidates",
+                "candidates": [p["canonical"] for p in matches],
+                "previous_file_preserved": True,
+                "saved_reloaded": False,
+                "fcstd_path": fcstd_path,
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+
+        target = matches[0]
+        readback_before_m = float(target["value_m"])
+        if expected_before_m is not None and abs(readback_before_m - float(expected_before_m)) > 1e-5:
+            payload = {
+                "ok": False,
+                "write_called": False,
+                "candidate_count": 1,
+                "unresolved_reason": "ConflictingIdentities",
+                "readback_before_m": readback_before_m,
+                "expected_before_m": float(expected_before_m),
+                "previous_file_preserved": True,
+                "saved_reloaded": False,
+                "fcstd_path": fcstd_path,
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+
+        if not math.isfinite(requested_m) or requested_m <= 0.0:
+            payload = {
+                "ok": False,
+                "write_called": True,
+                "regen_status": "failed",
+                "candidate_count": 1,
+                "matched_parameter": target["canonical"],
+                "readback_before_m": readback_before_m,
+                "requested_value_m": requested_m,
+                "error": f"Invalid non-positive requested value: {requested_m}",
+                "previous_file_preserved": True,
+                "saved_reloaded": False,
+                "fcstd_path": fcstd_path,
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+
+        requested_mm = requested_m * M_TO_MM
+        obj = doc.getObject(target["object_name"])
+        if target["kind"] == "sketch_constraint":
+            obj.setDatum(target["constraint_name"], App.Units.Quantity(f"{requested_mm} mm"))
+        elif target["kind"] == "feature_length":
+            setattr(obj, target["property"], requested_mm)
+        elif target["kind"] == "offset_half_thickness":
+            obj.Value = -requested_mm
+
+        doc.recompute()
+        # Verify zero feature errors & valid solid
+        errored = [o.Name for o in doc.Objects if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])]
+        new_res = doc.getObject(res_name)
+        if errored or new_res is None or new_res.Shape.isNull() or new_res.Shape.Volume <= 0:
+            payload = {
+                "ok": False,
+                "write_called": True,
+                "regen_status": "failed",
+                "candidate_count": 1,
+                "matched_parameter": target["canonical"],
+                "readback_before_m": readback_before_m,
+                "errored_objects": errored,
+                "previous_file_preserved": True,
+                "saved_reloaded": False,
+                "fcstd_path": fcstd_path,
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
+
+        doc.saveAs(out_fcstd)
+    finally:
+        App.closeDocument(doc.Name)
+
+    # Mandatory cold post_reload verification from saved out_fcstd
+    reloaded = App.openDocument(out_fcstd)
+    try:
+        res_name = reloaded.Meta.get("crosscad_result_object") or "Result"
+        sweep_name = reloaded.Meta.get("crosscad_sweep_object")
+        r_obj = reloaded.getObject(res_name)
+        baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **_measure_solid_si(r_obj.Shape)}
+        local_feats = _extract_local_features(r_obj.Shape)
+        sweep_area = None
+        if sweep_name and reloaded.getObject(sweep_name) is not None:
+            sweep_area = float(reloaded.getObject(sweep_name).Shape.Area) * 1e-6
+        after_params = _match_editable_param(_collect_editable_params(reloaded), target["canonical"])
+        readback_after_m = float(after_params[0]["value_m"]) if after_params else None
+        payload = {
+            "ok": True,
+            "write_called": True,
+            "regen_status": "current",
+            "saved_reloaded": True,
+            "previous_file_preserved": Path(out_fcstd).resolve() != Path(fcstd_path).resolve(),
+            "session_cleared": True,
+            "candidate_count": 1,
+            "matched_parameter": target["canonical"],
+            "readback_before_m": readback_before_m,
+            "readback_after_m": readback_after_m,
+            "volume_before_m3": vol_before,
+            "volume_after_m3": baseline["volume_m3"],
+            "sweep_surface_area_m2": sweep_area,
+            "baseline": baseline,
+            "local_features": local_feats,
+            "output_fcstd": out_fcstd,
+            "freecad_version": ".".join(App.Version()[:3]),
+            "occt_version": Part.OCC_VERSION,
+        }
+        out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    finally:
+        App.closeDocument(reloaded.Name)
+
+
+def _run_export_ir(job: dict[str, Any]) -> None:
+    fcstd_path = str(job["fcstd_path"])
+    out_result = Path(job["out_result"])
+    out_result.parent.mkdir(parents=True, exist_ok=True)
+    doc = App.openDocument(fcstd_path)
+    try:
+        mode = doc.Meta.get("crosscad_parametric_mode", "")
+        nodes: list[dict[str, Any]] = []
+        if mode == "partdesign":
+            body = doc.getObject(doc.Meta.get("crosscad_result_object", "Body"))
+            for feat in body.Group:
+                tid = getattr(feat, "TypeId", "")
+                if tid not in ("PartDesign::Pad", "PartDesign::Pocket"):
+                    continue
+                sk = feat.Profile[0] if isinstance(feat.Profile, tuple) else feat.Profile
+                sk_id = sk.Name
+                # Export sketch geometry cleanly in SI meters
+                prims: list[dict[str, Any]] = []
+                w_name = f"{sk_id}__width"
+                h_name = f"{sk_id}__height"
+                d_name = f"{sk_id}__diameter"
+                c_names = {c.Name for c in sk.Constraints if c.Name}
+                if w_name in c_names and h_name in c_names:
+                    w_m = float(sk.getDatum(w_name).Value) * 1e-3
+                    h_m = float(sk.getDatum(h_name).Value) * 1e-3
+                    prims.append({"kind": "rectangle", "cx": 0.0, "cy": 0.0, "width": w_m, "height": h_m})
+                elif d_name in c_names:
+                    d_m = float(sk.getDatum(d_name).Value) * 1e-3
+                    prims.append({"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": d_m})
+                nodes.append({
+                    "id": sk_id,
+                    "type": "sketch",
+                    "ref": {"datum": "front", "offset": 0.0},
+                    "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                    "profile": prims,
+                })
+                if tid == "PartDesign::Pad":
+                    nodes.append({
+                        "id": feat.Name,
+                        "type": "extrude",
+                        "sketch": sk_id,
+                        "operation": "boss",
+                        "end": "blind",
+                        "depth": float(feat.Length.Value) * 1e-3,
+                    })
+                else:
+                    end_c = "through_all" if str(feat.Type) == "ThroughAll" else "blind"
+                    enode: dict[str, Any] = {
+                        "id": feat.Name,
+                        "type": "extrude",
+                        "sketch": sk_id,
+                        "operation": "cut",
+                        "end": end_c,
+                    }
+                    if end_c == "blind":
+                        enode["depth"] = float(feat.Length.Value) * 1e-3
+                    nodes.append(enode)
+        elif mode == "assoc_sweep":
+            sk_path = doc.getObject(doc.Meta["crosscad_path_sketch"])
+            sw = doc.getObject(doc.Meta["crosscad_sweep_object"])
+            sk_sec = sw.Sections[0]
+            sk_hole = doc.getObject(doc.Meta["crosscad_hole_sketch"])
+            thk_obj = doc.getObject(doc.Meta["crosscad_result_object"]).Base
+            thk_neg = thk_obj.Source
+            cut_obj = doc.getObject(doc.Meta["crosscad_result_object"])
+            ext_tool = cut_obj.Tool
+
+            e_path = sk_path.Shape.Edges[0]
+            p1 = e_path.valueAt(e_path.FirstParameter)
+            pm = e_path.valueAt(0.5 * (e_path.FirstParameter + e_path.LastParameter))
+            p2 = e_path.valueAt(e_path.LastParameter)
+            nodes.append({
+                "id": sk_path.Name,
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [{
+                    "kind": "arc_3point",
+                    "driving_radius": True,
+                    "lock_center": True,
+                    "lock_angles": True,
+                    "x1": p1.x * 1e-3, "y1": p1.y * 1e-3,
+                    "xm": pm.x * 1e-3, "ym": pm.y * 1e-3,
+                    "x2": p2.x * 1e-3, "y2": p2.y * 1e-3,
+                }],
+            })
+            # Section sketch world frame & local arc
+            s_pl = sk_sec.Placement
+            sx = s_pl.Rotation.multVec(App.Vector(1, 0, 0))
+            sy = s_pl.Rotation.multVec(App.Vector(0, 1, 0))
+            se = sk_sec.Shape.Edges[0]
+            inv_s = s_pl.inverse()
+            sp1 = inv_s.multVec(se.valueAt(se.FirstParameter))
+            spm = inv_s.multVec(se.valueAt(0.5 * (se.FirstParameter + se.LastParameter)))
+            sp2 = inv_s.multVec(se.valueAt(se.LastParameter))
+            nodes.append({
+                "id": sk_sec.Name,
+                "type": "sketch",
+                "ref": {"attach": {"kind": "curve_normal", "curve": sk_path.Name, "at": "start"}},
+                "frame": {
+                    "origin": [s_pl.Base.x * 1e-3, s_pl.Base.y * 1e-3, s_pl.Base.z * 1e-3],
+                    "xdir": [sx.x, sx.y, sx.z],
+                    "ydir": [sy.x, sy.y, sy.z],
+                },
+                "profile": [{
+                    "kind": "arc_3point",
+                    "x1": sp1.x * 1e-3, "y1": sp1.y * 1e-3,
+                    "xm": spm.x * 1e-3, "ym": spm.y * 1e-3,
+                    "x2": sp2.x * 1e-3, "y2": sp2.y * 1e-3,
+                }],
+            })
+            nodes.append({"id": sw.Name, "type": "surface_sweep", "sketch": sk_sec.Name, "path": sk_path.Name})
+            nodes.append({"id": thk_obj.Name, "type": "thicken", "surface": sw.Name, "thickness": abs(float(thk_neg.Value)) * 1e-3, "side": "both"})
+
+            h_pl = sk_hole.Placement
+            hx = h_pl.Rotation.multVec(App.Vector(1, 0, 0))
+            hy = h_pl.Rotation.multVec(App.Vector(0, 1, 0))
+            hz = h_pl.Rotation.multVec(App.Vector(0, 0, 1))
+            param = float(sk_hole.MapPathParameter)
+            base_pt = e_path.valueAt(e_path.FirstParameter + param * (e_path.LastParameter - e_path.FirstParameter))
+            # Signed offset along outward radial vector
+            diff = h_pl.Base.sub(base_pt)
+            diam_m = float(sk_hole.getDatum(f"{sk_hole.Name}__diameter").Value) * 1e-3
+            n_off_m = diff.Length * 1e-3
+            # Determine frame normal sign matching radial outward direction
+            cut_reversed = (float(ext_tool.LengthFwd.Value) > 0.0)
+            nodes.append({
+                "id": sk_hole.Name,
+                "type": "sketch",
+                "ref": {"attach": {"kind": "point_on_curve", "curve": sk_path.Name, "at": param, "normal_offset": n_off_m}},
+                "frame": {
+                    "origin": [h_pl.Base.x * 1e-3, h_pl.Base.y * 1e-3, h_pl.Base.z * 1e-3],
+                    "xdir": [hx.x, hx.y, hx.z],
+                    "ydir": [hy.x, hy.y, hy.z],
+                },
+                "profile": [{"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": diam_m}],
+            })
+            depth_m = max(float(ext_tool.LengthFwd.Value), float(ext_tool.LengthRev.Value)) * 1e-3
+            nodes.append({
+                "id": cut_obj.Name,
+                "type": "extrude",
+                "sketch": sk_hole.Name,
+                "operation": "cut",
+                "end": "blind",
+                "reversed": cut_reversed,
+                "depth": depth_m,
+            })
+        else:
+            raise ValueError(f"export_ir does not yet support parametric mode {mode!r}")
+
+        ir_graph = {
+            "schema_version": "crosscad-ir/1.4",
+            "profile_version": "1.4.0",
+            "units": "meters",
+            "extrude_direction_basis": "sketch_frame",
+            "document_type": "part",
+            "nodes": nodes,
+        }
+        payload = {
+            "ok": True,
+            "fcstd_path": fcstd_path,
+            "parametric_mode": mode,
+            "ir": ir_graph,
+            "freecad_version": ".".join(App.Version()[:3]),
+            "occt_version": Part.OCC_VERSION,
+        }
+        out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    finally:
+        App.closeDocument(doc.Name)
+
+
 def run_job(job_path: str) -> None:
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    action = str(job.get("action", "compile"))
+    if action == "inspect_params":
+        _run_inspect_params(job)
+        return
+    if action == "l4_edit":
+        _run_l4_edit(job)
+        return
+    if action == "export_ir":
+        _run_export_ir(job)
+        return
+
     graph = job["graph"]
     out_fcstd = str(job["out_fcstd"])
     out_result = Path(job["out_result"])
@@ -1120,6 +1841,7 @@ def run_job(job_path: str) -> None:
     try:
         metadata_notes: list[dict[str, Any]] = []
         object_names: list[str] = []
+        parametric_mode = "brep"
         if is_asm:
             leaves: list[tuple[str, Part.Shape]] = []
             _collect_assembly_leaves(graph, pkg_root, App.Matrix(), "", leaves, metadata_notes)
@@ -1128,10 +1850,22 @@ def run_job(job_path: str) -> None:
                 obj.Shape = shape
                 object_names.append(obj.Name)
         else:
-            shape, metadata_notes = _compile_part_shape(graph)
-            obj = doc.addObject("Part::Feature", "Result")
-            obj.Shape = shape
-            object_names.append(obj.Name)
+            built = _try_build_parametric_partdesign(doc, graph)
+            if built is None:
+                built = _try_build_parametric_assoc_sweep(doc, graph)
+            if built is not None:
+                res_name, metadata_notes = built
+                object_names.append(res_name)
+                parametric_mode = doc.Meta.get("crosscad_parametric_mode", "parametric")
+            else:
+                shape, metadata_notes = _compile_part_shape(graph)
+                obj = doc.addObject("Part::Feature", "Result")
+                obj.Shape = shape
+                object_names.append(obj.Name)
+                meta = dict(doc.Meta)
+                meta["crosscad_result_object"] = obj.Name
+                meta["crosscad_parametric_mode"] = "brep"
+                doc.Meta = meta
 
         doc.recompute()
         doc.saveAs(out_fcstd)
@@ -1142,11 +1876,14 @@ def run_job(job_path: str) -> None:
     reloaded = App.openDocument(out_fcstd)
     try:
         component_baselines: list[dict[str, Any]] = []
+        local_features: dict[str, Any] | None = None
         for name in object_names:
             obj = reloaded.getObject(name)
             if obj is None or obj.Shape is None or obj.Shape.isNull():
                 raise RuntimeError(f"final_reload missing solid object {name!r}")
             component_baselines.append(_measure_solid_si(obj.Shape))
+            if len(object_names) == 1:
+                local_features = _extract_local_features(obj.Shape)
         if len(component_baselines) == 1:
             baseline = {
                 "units": "meters",
@@ -1159,9 +1896,11 @@ def run_job(job_path: str) -> None:
             "ok": True,
             "verify_mode": "final_reload",
             "document_type": "assembly" if is_asm else "part",
+            "parametric_mode": parametric_mode,
             "fcstd_path": out_fcstd,
             "component_count": len(component_baselines),
             "baseline": baseline,
+            "local_features": local_features,
             "metadata_notes": metadata_notes,
             "freecad_version": ".".join(App.Version()[:3]),
             "occt_version": Part.OCC_VERSION,

@@ -74,7 +74,8 @@ state = ServerState()
 
 RESTRICTED_TOOLS = frozenset({
     "execute_code", "execute_code_async", "execute_code_headless",
-    "freecad_execute_ir",
+    "freecad_execute_ir", "freecad_inspect_editable_parameters",
+    "freecad_l4_edit_parameter", "freecad_export_ir",
     "run_fem_analysis", "reload_document", "insert_part_from_library",
     "get_parts_list", "get_async_status",
     "create_spatial_comment", "list_spatial_comments",
@@ -1159,6 +1160,78 @@ def freecad_execute_ir(
             freecadcmd=cmd,
             timeout=timeout,
         )
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
+@tool
+def freecad_inspect_editable_parameters(
+    ctx: Context,
+    fcstd_path: str,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """List editable named constraints and driving dimensions in a saved .FCStd file."""
+    import json
+    from pathlib import Path
+    from .crosscad.l4_edit import inspect_editable_parameters
+
+    res = inspect_editable_parameters(Path(fcstd_path), freecadcmd=_detect_server_freecadcmd(), timeout=timeout)
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
+@tool
+def freecad_l4_edit_parameter(
+    ctx: Context,
+    fcstd_path: str,
+    parameter: str,
+    requested_value_m: float,
+    expected_before_m: float | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 120.0,
+) -> ToolResponse:
+    """Cold-start L4 edit with uniqueness/conflict guards and post-reload verification."""
+    import json
+    from pathlib import Path
+    from .crosscad.l4_edit import l4_edit_parameter
+
+    res = l4_edit_parameter(
+        Path(fcstd_path),
+        parameter,
+        requested_value_m,
+        expected_before_m=expected_before_m,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    )
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
+@tool
+def freecad_export_ir(
+    ctx: Context,
+    fcstd_path: str,
+    output_ir: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Reverse-export a parametric .FCStd file to validated Layer 1 crosscad-ir/1.4."""
+    import json
+    from pathlib import Path
+    from .crosscad.exporter import export_fcstd_to_ir
+
+    res = export_fcstd_to_ir(
+        Path(fcstd_path),
+        out_ir=Path(output_ir) if output_ir else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    )
     text = json.dumps(res, ensure_ascii=False, indent=2)
     if not res.get("ok"):
         return ErrorResponse([TextContent(type="text", text=text)])
