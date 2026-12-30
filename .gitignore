@@ -1,0 +1,27 @@
+__pycache__/
+.venv/
+.pytest_cache/
+.crosscad_cache/
+results/
+scratch/
+
+# Python
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and secrets
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
