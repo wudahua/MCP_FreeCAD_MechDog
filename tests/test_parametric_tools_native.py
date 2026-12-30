@@ -40,17 +40,19 @@ def test_incremental_partdesign_modeling_and_l4_edit(tmp_path: Path) -> None:
     r_pad = pad(fc, "SkBase", 20.0, name="PadBase", expect={"volume_mm3": 96000.0}, freecadcmd=COMMAND)
     assert r_pad["ok"], r_pad
 
+    # Attach hole sketch to datum XY_Plane (TNP-immune across FreeCAD 1.1.x and 26.x)
     assert create_sketch(
         fc,
         "SkHole",
         [{"kind": "circle", "cx": 0, "cy": 0, "diameter": 10}],
-        face_near_mm=[0, 0, 20],
+        plane="XY_Plane",
         freecadcmd=COMMAND,
     )["ok"]
     r_pkt = pocket(
         fc,
         "SkHole",
         mode="through_all",
+        reversed=True,
         name="PktHole",
         expect={"volume_mm3": 96000.0 - math.pi * 25.0 * 20.0},
         freecadcmd=COMMAND,
