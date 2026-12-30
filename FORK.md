@@ -17,10 +17,12 @@
 
 ### MechDog 自研新增
 - `freecad_server_info` MCP 元数据工具（声明 `profiles_supported`、`package_version`、`conformance_level` 与 `OpenCASCADE` 内核信息）
-- `src/freecad_mcp/crosscad/`：`CrossCAD-IR` `L0–L4` 双向闭环模块
+- `src/freecad_mcp/crosscad/`：`CrossCAD-IR` `L0–L4` 双向闭环模块（已全量实测通过 `58/58` L1/L2、`26/26` 商业交接包 L3 `final_reload`、原生 L4 冷启动无状态二改与逆向导出往返）
   - `adapter.py`：离线 `L1/L2` 黑盒校验与 FreeCAD 降级计划器（严禁导入 `FreeCAD`/`Part`，必报 `native_called: false`）
-  - 后续里程碑：`compiler.py`（L3 原生 `.FCStd` 编译）、`exporter.py`（L3 逆向导出）、`baseline.py`（`final_reload` SI 基准提取）、`l4_edit.py`（L4 参数发现与守卫改参）
-- 后续里程碑 `src/freecad_mcp/tools/`：结构化原生参数化建模工具（`PartDesign::Body` / `Sketcher` / `Assembly` + 数值自验）
+  - `baseline.py` / `_freecad_worker.py` / `compiler.py`：`L3` 原生 `.FCStd` 编译与 `final_reload` SI 基准提取
+  - `l4_edit.py`：`L4` 参数发现与守卫改参（`freecad_inspect_editable_parameters` / `freecad_l4_edit_parameter`）
+  - `exporter.py`：`L3` 逆向导出（`freecad_export_ir` → Layer 1 `crosscad-ir/1.4`）
+- `src/freecad_mcp/tools/`：结构化原生 `PartDesign` 参数化建模工具层（11 个 MCP 工具：Body/草图/Pad/Pocket/Revolve/Hole/Fillet/Chamfer/Sweep/Shell/批量建件/测量/装配干涉检测，全部支持 `final_reload` 数值自验并兼容 `L4` 二改）
 
 ## 合规声明
 

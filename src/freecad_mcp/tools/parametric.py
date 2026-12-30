@@ -1,0 +1,377 @@
+"""Pure-Python host orchestrator for structured native FreeCAD parametric modeling.
+
+Never imports ``FreeCAD`` on the host. Supports offline ``dry_run`` validation and
+isolated ``FreeCADCmd`` execution with mandatory ``final_reload`` numerical verification.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from ..crosscad.compiler import _resolve_freecadcmd
+from ..headless import run_headless
+
+_WORKER_PATH = Path(__file__).resolve().with_name("_modeling_worker.py")
+
+SUPPORTED_OPS: frozenset[str] = frozenset({
+    "create_body",
+    "create_sketch",
+    "pad",
+    "pocket",
+    "revolve",
+    "hole",
+    "fillet",
+    "chamfer",
+    "pipe",
+    "thickness",
+    "polar_pattern",
+    "linear_pattern",
+    "export_step",
+    "export_stl",
+})
+
+
+def _pos(value: Any, label: str) -> None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or float(value) <= 0.0:
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+
+
+def validate_steps(steps: list[dict[str, Any]]) -> list[str]:
+    """Validate structured modeling steps purely offline; returns list of error messages."""
+    errors: list[str] = []
+    if not isinstance(steps, list) or not steps:
+        return ["steps must be a non-empty list"]
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            errors.append(f"steps[{idx}] must be an object")
+            continue
+        op = str(step.get("op") or "").lower()
+        if op not in SUPPORTED_OPS:
+            errors.append(f"steps[{idx}].op {op!r} is unsupported (allowed: {sorted(SUPPORTED_OPS)})")
+            continue
+        try:
+            if op == "pad":
+                if not step.get("sketch"):
+                    raise ValueError("missing sketch")
+                _pos(step.get("length_mm"), "length_mm")
+            elif op == "pocket":
+                if not step.get("sketch"):
+                    raise ValueError("missing sketch")
+                if str(step.get("mode", "length")).lower() != "through_all":
+                    _pos(step.get("length_mm"), "length_mm")
+            elif op == "revolve":
+                if not step.get("sketch"):
+                    raise ValueError("missing sketch")
+                _pos(step.get("angle_deg", 360.0), "angle_deg")
+            elif op == "hole":
+                if not step.get("sketch"):
+                    raise ValueError("missing sketch")
+                _pos(step.get("diameter_mm"), "diameter_mm")
+                if not step.get("through", True):
+                    _pos(step.get("depth_mm"), "depth_mm")
+            elif op == "fillet":
+                if not step.get("edge_near_mm"):
+                    raise ValueError("missing edge_near_mm")
+                _pos(step.get("radius_mm"), "radius_mm")
+            elif op == "chamfer":
+                if not step.get("edge_near_mm"):
+                    raise ValueError("missing edge_near_mm")
+                _pos(step.get("size_mm"), "size_mm")
+            elif op == "pipe":
+                if not step.get("profile_sketch") or not step.get("spine_sketch"):
+                    raise ValueError("pipe requires profile_sketch and spine_sketch")
+            elif op == "thickness":
+                if not step.get("remove_face_near_mm"):
+                    raise ValueError("missing remove_face_near_mm")
+                _pos(step.get("thickness_mm"), "thickness_mm")
+            elif op == "create_sketch":
+                if not step.get("primitives"):
+                    raise ValueError("create_sketch requires non-empty primitives")
+            elif op in ("export_step", "export_stl"):
+                if not step.get("output_path"):
+                    raise ValueError(f"{op} requires output_path")
+        except ValueError as exc:
+            errors.append(f"steps[{idx}] ({op}): {exc}")
+    return errors
+
+
+def _run_worker(job: dict[str, Any], *, freecadcmd: list[str] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+    cmd = _resolve_freecadcmd(freecadcmd)
+    with tempfile.TemporaryDirectory(prefix="fc_model_") as td:
+        job_path = Path(td) / "job.json"
+        res_path = Path(td) / "result.json"
+        job_payload = {**job, "out_result": str(res_path)}
+        job_path.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
+        snippet = (
+            "import runpy; "
+            f"ns = runpy.run_path({str(_WORKER_PATH)!r}); "
+            f"ns['run_modeling_job']({str(job_path)!r})"
+        )
+        run = run_headless(snippet, timeout, cmd)
+        if not run.get("success") or not res_path.is_file():
+            return {
+                "ok": False,
+                "native_called": True,
+                "error": run.get("error") or "modeling worker did not produce result JSON",
+                "output": run.get("output", ""),
+            }
+        data = json.loads(res_path.read_text(encoding="utf-8"))
+        data["native_called"] = True
+        return data
+
+
+def build_parametric_part(
+    fcstd_path: Path,
+    steps: list[dict[str, Any]],
+    *,
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: Path | None = None,
+    dry_run: bool = False,
+    freecadcmd: list[str] | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Run a sequence of structured PartDesign steps with reloaded self-verification."""
+    errors = validate_steps(steps)
+    if errors:
+        return {"ok": False, "native_called": False, "errors": errors}
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "native_called": False,
+            "step_count": len(steps),
+            "ops": [s["op"] for s in steps],
+        }
+    src = Path(fcstd_path).resolve()
+    dst = Path(output_fcstd).resolve() if output_fcstd else src
+    return _run_worker(
+        {
+            "action": "run_steps",
+            "fcstd_path": str(src) if src.is_file() else None,
+            "out_fcstd": str(dst),
+            "body": body,
+            "steps": steps,
+            "expect": expect,
+        },
+        freecadcmd=freecadcmd,
+        timeout=timeout,
+    )
+
+
+def create_body(fcstd_path: Path, name: str = "Body", **kwargs: Any) -> dict[str, Any]:
+    return build_parametric_part(fcstd_path, [{"op": "create_body", "name": name}], body=name, **kwargs)
+
+
+def create_sketch(
+    fcstd_path: Path,
+    name: str,
+    primitives: list[dict[str, Any]],
+    *,
+    body: str | None = None,
+    plane: str = "XY_Plane",
+    offset_mm: float = 0.0,
+    face_near_mm: list[float] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "op": "create_sketch",
+        "name": name,
+        "body": body,
+        "plane": plane,
+        "offset_mm": offset_mm,
+        "face_near_mm": face_near_mm,
+        "primitives": primitives,
+    }
+    return build_parametric_part(fcstd_path, [step], body=body, **kwargs)
+
+
+def pad(
+    fcstd_path: Path,
+    sketch: str,
+    length_mm: float,
+    *,
+    name: str = "Pad",
+    body: str | None = None,
+    symmetric: bool = False,
+    reversed: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{"op": "pad", "name": name, "body": body, "sketch": sketch, "length_mm": length_mm, "symmetric": symmetric, "reversed": reversed}],
+        body=body,
+        **kwargs,
+    )
+
+
+def pocket(
+    fcstd_path: Path,
+    sketch: str,
+    *,
+    mode: str = "length",
+    length_mm: float | None = None,
+    name: str = "Pocket",
+    body: str | None = None,
+    symmetric: bool = False,
+    reversed: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{"op": "pocket", "name": name, "body": body, "sketch": sketch, "mode": mode, "length_mm": length_mm, "symmetric": symmetric, "reversed": reversed}],
+        body=body,
+        **kwargs,
+    )
+
+
+def revolve(
+    fcstd_path: Path,
+    sketch: str,
+    *,
+    axis: str = "V",
+    angle_deg: float = 360.0,
+    name: str = "Revolution",
+    body: str | None = None,
+    reversed: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{"op": "revolve", "name": name, "body": body, "sketch": sketch, "axis": axis, "angle_deg": angle_deg, "reversed": reversed}],
+        body=body,
+        **kwargs,
+    )
+
+
+def hole(
+    fcstd_path: Path,
+    sketch: str,
+    diameter_mm: float,
+    *,
+    through: bool = True,
+    depth_mm: float | None = None,
+    counterbore_diameter_mm: float | None = None,
+    counterbore_depth_mm: float | None = None,
+    countersink_diameter_mm: float | None = None,
+    countersink_angle_deg: float = 90.0,
+    name: str = "Hole",
+    body: str | None = None,
+    reversed: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{
+            "op": "hole", "name": name, "body": body, "sketch": sketch,
+            "diameter_mm": diameter_mm, "through": through, "depth_mm": depth_mm,
+            "counterbore_diameter_mm": counterbore_diameter_mm,
+            "counterbore_depth_mm": counterbore_depth_mm,
+            "countersink_diameter_mm": countersink_diameter_mm,
+            "countersink_angle_deg": countersink_angle_deg,
+            "reversed": reversed,
+        }],
+        body=body,
+        **kwargs,
+    )
+
+
+def fillet_chamfer(
+    fcstd_path: Path,
+    kind: str,
+    edge_near_mm: list[list[float]],
+    size_mm: float,
+    *,
+    size2_mm: float | None = None,
+    edge_kind: str | None = None,
+    name: str | None = None,
+    body: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    k = kind.lower()
+    if k == "fillet":
+        step: dict[str, Any] = {
+            "op": "fillet", "name": name or "Fillet", "body": body,
+            "edge_near_mm": edge_near_mm, "radius_mm": size_mm, "edge_kind": edge_kind,
+        }
+    elif k == "chamfer":
+        step = {
+            "op": "chamfer", "name": name or "Chamfer", "body": body,
+            "edge_near_mm": edge_near_mm, "size_mm": size_mm, "size2_mm": size2_mm, "edge_kind": edge_kind,
+        }
+    else:
+        return {"ok": False, "native_called": False, "errors": [f"kind must be 'fillet' or 'chamfer', got {kind!r}"]}
+    return build_parametric_part(fcstd_path, [step], body=body, **kwargs)
+
+
+def sweep_or_shell(
+    fcstd_path: Path,
+    kind: str,
+    *,
+    profile_sketch: str | None = None,
+    spine_sketch: str | None = None,
+    frenet: bool = False,
+    remove_face_near_mm: list[list[float]] | None = None,
+    thickness_mm: float | None = None,
+    inward: bool = True,
+    name: str | None = None,
+    body: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    k = kind.lower()
+    if k == "pipe":
+        step: dict[str, Any] = {
+            "op": "pipe", "name": name or "AdditivePipe", "body": body,
+            "profile_sketch": profile_sketch, "spine_sketch": spine_sketch, "frenet": frenet,
+        }
+    elif k == "thickness":
+        step = {
+            "op": "thickness", "name": name or "Thickness", "body": body,
+            "remove_face_near_mm": remove_face_near_mm, "thickness_mm": thickness_mm, "inward": inward,
+        }
+    else:
+        return {"ok": False, "native_called": False, "errors": [f"kind must be 'pipe' or 'thickness', got {kind!r}"]}
+    return build_parametric_part(fcstd_path, [step], body=body, **kwargs)
+
+
+def measure_body(
+    fcstd_path: Path,
+    *,
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    freecadcmd: list[str] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    src = Path(fcstd_path).resolve()
+    if not src.is_file():
+        return {"ok": False, "native_called": False, "error": f"File not found: {src}"}
+    return _run_worker(
+        {"action": "measure", "fcstd_path": str(src), "body": body, "expect": expect},
+        freecadcmd=freecadcmd,
+        timeout=timeout,
+    )
+
+
+def assemble_parts(
+    output_fcstd: Path,
+    parts: list[dict[str, Any]],
+    *,
+    clash_tol_mm3: float = 1e-3,
+    freecadcmd: list[str] | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    if not parts:
+        return {"ok": False, "native_called": False, "error": "parts must be non-empty"}
+    return _run_worker(
+        {
+            "action": "assemble",
+            "out_fcstd": str(Path(output_fcstd).resolve()),
+            "parts": parts,
+            "clash_tol_mm3": clash_tol_mm3,
+        },
+        freecadcmd=freecadcmd,
+        timeout=timeout,
+    )

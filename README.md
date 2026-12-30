@@ -4,13 +4,17 @@
 >
 > 详见 [FORK.md](FORK.md)（上游基线与合规边界）与 [AGENTS.md](AGENTS.md)（`CrossCAD-IR §7.2` 异步协同协议）。
 
-### CrossCAD-IR 离线 `L1/L2` 黑盒适配器
+### CrossCAD-IR `L0–L4` 与结构化参数化建模
 
-```bash
-# 纯离线校验与 FreeCAD 降级规划（严禁导入 FreeCAD，必报 native_called: false）
-python -m freecad_mcp.crosscad.adapter --level L1 --in ir.json --out result.json
-python -m freecad_mcp.crosscad.adapter --level L2 --in ir.json --out result.json
-```
+- **离线 `L1/L2` 黑盒适配器**（`58/58` 冻结样件，严禁导入 FreeCAD，必报 `native_called: false`）：
+  ```bash
+  python -m freecad_mcp.crosscad.adapter --level L1 --in ir.json --out result.json
+  python -m freecad_mcp.crosscad.adapter --level L2 --in ir.json --out result.json
+  ```
+- **CrossCAD-IR 双向闭环 MCP 工具**（`26/26` 商业交接包 `L3 final_reload` + 原生无状态 `L4` 二改）：
+  `freecad_server_info`、`freecad_execute_ir`、`freecad_inspect_editable_parameters`、`freecad_l4_edit_parameter`、`freecad_export_ir`
+- **结构化原生 `PartDesign` 参数化建模工具**（带命名约束草图、`final_reload` 数值自验、STEP/STL 导出与装配干涉检测）：
+  `freecad_create_body`、`freecad_create_sketch`、`freecad_pad`、`freecad_pocket`、`freecad_revolve`、`freecad_hole`、`freecad_fillet_chamfer`、`freecad_sweep_or_shell`、`freecad_measure_body`、`freecad_build_parametric_part`、`freecad_assemble_parts`
 
 ---
 

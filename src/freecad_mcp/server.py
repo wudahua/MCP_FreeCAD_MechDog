@@ -76,6 +76,11 @@ RESTRICTED_TOOLS = frozenset({
     "execute_code", "execute_code_async", "execute_code_headless",
     "freecad_execute_ir", "freecad_inspect_editable_parameters",
     "freecad_l4_edit_parameter", "freecad_export_ir",
+    "freecad_create_body", "freecad_create_sketch", "freecad_pad",
+    "freecad_pocket", "freecad_revolve", "freecad_hole",
+    "freecad_fillet_chamfer", "freecad_sweep_or_shell",
+    "freecad_measure_body", "freecad_build_parametric_part",
+    "freecad_assemble_parts",
     "run_fem_analysis", "reload_document", "insert_part_from_library",
     "get_parts_list", "get_async_status",
     "create_spatial_comment", "list_spatial_comments",
@@ -1236,6 +1241,354 @@ def freecad_export_ir(
     if not res.get("ok"):
         return ErrorResponse([TextContent(type="text", text=text)])
     return [TextContent(type="text", text=text)]
+
+
+def _parametric_reply(res: dict[str, Any]) -> ToolResponse:
+    import json
+
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
+@tool
+def freecad_create_body(
+    ctx: Context,
+    fcstd_path: str,
+    name: str = "Body",
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Create a native PartDesign::Body in a .FCStd file with reloaded self-verification."""
+    from pathlib import Path
+    from .tools import create_body
+
+    return _parametric_reply(create_body(
+        Path(fcstd_path),
+        name=name,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_create_sketch(
+    ctx: Context,
+    fcstd_path: str,
+    name: str,
+    primitives: list[dict[str, Any]],
+    body: str | None = None,
+    plane: str = "XY_Plane",
+    offset_mm: float = 0.0,
+    face_near_mm: list[float] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Create a constrained Sketcher::SketchObject on a datum plane or planar face anchor."""
+    from pathlib import Path
+    from .tools import create_sketch
+
+    return _parametric_reply(create_sketch(
+        Path(fcstd_path),
+        name,
+        primitives,
+        body=body,
+        plane=plane,
+        offset_mm=offset_mm,
+        face_near_mm=face_near_mm,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_pad(
+    ctx: Context,
+    fcstd_path: str,
+    sketch: str,
+    length_mm: float,
+    name: str = "Pad",
+    body: str | None = None,
+    symmetric: bool = False,
+    reversed: bool = False,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Add a PartDesign::Pad feature with reloaded numerical verification."""
+    from pathlib import Path
+    from .tools import pad
+
+    return _parametric_reply(pad(
+        Path(fcstd_path),
+        sketch,
+        length_mm,
+        name=name,
+        body=body,
+        symmetric=symmetric,
+        reversed=reversed,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_pocket(
+    ctx: Context,
+    fcstd_path: str,
+    sketch: str,
+    mode: str = "length",
+    length_mm: float | None = None,
+    name: str = "Pocket",
+    body: str | None = None,
+    symmetric: bool = False,
+    reversed: bool = False,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Add a PartDesign::Pocket cut (length or through_all) with reloaded verification."""
+    from pathlib import Path
+    from .tools import pocket
+
+    return _parametric_reply(pocket(
+        Path(fcstd_path),
+        sketch,
+        mode=mode,
+        length_mm=length_mm,
+        name=name,
+        body=body,
+        symmetric=symmetric,
+        reversed=reversed,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_revolve(
+    ctx: Context,
+    fcstd_path: str,
+    sketch: str,
+    axis: str = "V",
+    angle_deg: float = 360.0,
+    name: str = "Revolution",
+    body: str | None = None,
+    reversed: bool = False,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Add a PartDesign::Revolution feature with reloaded numerical verification."""
+    from pathlib import Path
+    from .tools import revolve
+
+    return _parametric_reply(revolve(
+        Path(fcstd_path),
+        sketch,
+        axis=axis,
+        angle_deg=angle_deg,
+        name=name,
+        body=body,
+        reversed=reversed,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_hole(
+    ctx: Context,
+    fcstd_path: str,
+    sketch: str,
+    diameter_mm: float,
+    through: bool = True,
+    depth_mm: float | None = None,
+    counterbore_diameter_mm: float | None = None,
+    counterbore_depth_mm: float | None = None,
+    countersink_diameter_mm: float | None = None,
+    countersink_angle_deg: float = 90.0,
+    name: str = "Hole",
+    body: str | None = None,
+    reversed: bool = False,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Add a PartDesign::Hole (simple, counterbore, or countersink) with reloaded verification."""
+    from pathlib import Path
+    from .tools import hole
+
+    return _parametric_reply(hole(
+        Path(fcstd_path),
+        sketch,
+        diameter_mm,
+        through=through,
+        depth_mm=depth_mm,
+        counterbore_diameter_mm=counterbore_diameter_mm,
+        counterbore_depth_mm=counterbore_depth_mm,
+        countersink_diameter_mm=countersink_diameter_mm,
+        countersink_angle_deg=countersink_angle_deg,
+        name=name,
+        body=body,
+        reversed=reversed,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_fillet_chamfer(
+    ctx: Context,
+    fcstd_path: str,
+    kind: Literal["fillet", "chamfer"],
+    edge_near_mm: list[list[float]],
+    size_mm: float,
+    size2_mm: float | None = None,
+    edge_kind: str | None = None,
+    name: str | None = None,
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Add a PartDesign::Fillet or PartDesign::Chamfer matched by 3D edge anchor points."""
+    from pathlib import Path
+    from .tools import fillet_chamfer
+
+    return _parametric_reply(fillet_chamfer(
+        Path(fcstd_path),
+        kind,
+        edge_near_mm,
+        size_mm,
+        size2_mm=size2_mm,
+        edge_kind=edge_kind,
+        name=name,
+        body=body,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_sweep_or_shell(
+    ctx: Context,
+    fcstd_path: str,
+    kind: Literal["pipe", "thickness"],
+    profile_sketch: str | None = None,
+    spine_sketch: str | None = None,
+    frenet: bool = False,
+    remove_face_near_mm: list[list[float]] | None = None,
+    thickness_mm: float | None = None,
+    inward: bool = True,
+    name: str | None = None,
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 90.0,
+) -> ToolResponse:
+    """Add a PartDesign::AdditivePipe sweep or PartDesign::Thickness shell with verification."""
+    from pathlib import Path
+    from .tools import sweep_or_shell
+
+    return _parametric_reply(sweep_or_shell(
+        Path(fcstd_path),
+        kind,
+        profile_sketch=profile_sketch,
+        spine_sketch=spine_sketch,
+        frenet=frenet,
+        remove_face_near_mm=remove_face_near_mm,
+        thickness_mm=thickness_mm,
+        inward=inward,
+        name=name,
+        body=body,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_measure_body(
+    ctx: Context,
+    fcstd_path: str,
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Measure volume, area, COM, optimal bbox, inertia, topology, and feature tree of a .FCStd body."""
+    from pathlib import Path
+    from .tools import measure_body
+
+    return _parametric_reply(measure_body(
+        Path(fcstd_path),
+        body=body,
+        expect=expect,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_build_parametric_part(
+    ctx: Context,
+    fcstd_path: str,
+    steps: list[dict[str, Any]],
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    dry_run: bool = False,
+    timeout: PositiveTimeout = 120.0,
+) -> ToolResponse:
+    """Build a complete parametric PartDesign part from structured steps with assertions and dry_run."""
+    from pathlib import Path
+    from .tools import build_parametric_part
+
+    return _parametric_reply(build_parametric_part(
+        Path(fcstd_path),
+        steps,
+        body=body,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        dry_run=dry_run,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_assemble_parts(
+    ctx: Context,
+    output_fcstd: str,
+    parts: list[dict[str, Any]],
+    clash_tol_mm3: float = 1e-3,
+    timeout: PositiveTimeout = 120.0,
+) -> ToolResponse:
+    """Assemble multiple .FCStd parts with explicit placements and pairwise solid clash detection."""
+    from pathlib import Path
+    from .tools import assemble_parts
+
+    return _parametric_reply(assemble_parts(
+        Path(output_fcstd),
+        parts,
+        clash_tol_mm3=clash_tol_mm3,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
 
 
 @mcp.prompt()

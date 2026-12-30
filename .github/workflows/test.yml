@@ -120,5 +120,5 @@ jobs:
           "FREECAD_TEST_COMMAND=$argvJson" >> $env:GITHUB_ENV
           "FREECAD_TEST_CCX=$($ccx.FullName)" >> $env:GITHUB_ENV
           "FREECAD_USER_HOME=$env:RUNNER_TEMP/freecad-profile" >> $env:GITHUB_ENV
-      - name: Check Windows paths, stdin, native FEM, document transactions and CrossCAD-IR L3/L4
-        run: uv run --locked pytest -q tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py
+      - name: Check Windows paths, stdin, native FEM, document transactions and CrossCAD-IR L3/L4 + parametric tools
+        run: uv run --locked pytest -q tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py
