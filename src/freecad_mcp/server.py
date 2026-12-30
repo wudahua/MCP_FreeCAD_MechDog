@@ -74,6 +74,7 @@ state = ServerState()
 
 RESTRICTED_TOOLS = frozenset({
     "execute_code", "execute_code_async", "execute_code_headless",
+    "freecad_execute_ir",
     "run_fem_analysis", "reload_document", "insert_part_from_library",
     "get_parts_list", "get_async_status",
     "create_spatial_comment", "list_spatial_comments",
@@ -1110,6 +1111,58 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
         "restricted_mode": state.restricted_mode,
     }
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))]
+
+
+@tool
+def freecad_execute_ir(
+    ctx: Context,
+    ir_json: str | None = None,
+    ir_file: str | None = None,
+    output_fcstd: str | None = None,
+    package_root: str | None = None,
+    timeout: PositiveTimeout = 120.0,
+) -> ToolResponse:
+    """Compile a CrossCAD-IR graph into a native .FCStd with final_reload SI baseline."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from .crosscad.compiler import compile_ir_file, compile_ir_graph
+
+    if bool(ir_json) == bool(ir_file):
+        return ErrorResponse([
+            TextContent(
+                type="text",
+                text=json.dumps({
+                    "ok": False,
+                    "code": "IR_INVALID_INPUT",
+                    "message": "Pass strictly one of ir_json or ir_file.",
+                }),
+            )
+        ])
+
+    cmd = _detect_server_freecadcmd()
+    target = Path(output_fcstd) if output_fcstd else Path(tempfile.mkdtemp(prefix="fc_ir_")) / "model.FCStd"
+    if ir_file:
+        res = compile_ir_file(
+            Path(ir_file),
+            target,
+            package_root=Path(package_root) if package_root else None,
+            freecadcmd=cmd,
+            timeout=timeout,
+        )
+    else:
+        graph = json.loads(ir_json or "{}")
+        res = compile_ir_graph(
+            graph,
+            target,
+            package_root=Path(package_root) if package_root else None,
+            freecadcmd=cmd,
+            timeout=timeout,
+        )
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
 
 
 @mcp.prompt()

@@ -22,7 +22,7 @@ from ..version import __version__
 
 ADAPTER_NAME = "MCP_FreeCAD_MechDog"
 PROFILES_SUPPORTED: tuple[str, ...] = ("1.4", "1.3", "1.2", "1.1", "1.0")
-CONFORMANCE_LEVEL = "L2"
+CONFORMANCE_LEVEL = "L3"
 
 DATUM_NORMALS: dict[str, tuple[float, float, float]] = {
     "front": (0.0, 0.0, 1.0),

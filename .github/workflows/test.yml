@@ -48,6 +48,12 @@ jobs:
           - "mcp[cli]>=2,<3"
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout CrossCAD-IR v1.4.0 handoff packages
+        uses: actions/checkout@v4
+        with:
+          repository: wudahua/CrossCAD-IR
+          ref: v1.4.0
+          path: .crosscad_cache/CrossCAD-IR-1.4.0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -61,6 +67,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout CrossCAD-IR v1.4.0 handoff packages
+        uses: actions/checkout@v4
+        with:
+          repository: wudahua/CrossCAD-IR
+          ref: v1.4.0
+          path: .crosscad_cache/CrossCAD-IR-1.4.0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -96,5 +108,5 @@ jobs:
           "FREECAD_TEST_COMMAND=$argvJson" >> $env:GITHUB_ENV
           "FREECAD_TEST_CCX=$($ccx.FullName)" >> $env:GITHUB_ENV
           "FREECAD_USER_HOME=$env:RUNNER_TEMP/freecad-profile" >> $env:GITHUB_ENV
-      - name: Check Windows paths, stdin, native FEM and document transactions
-        run: uv run --locked pytest -q tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py
+      - name: Check Windows paths, stdin, native FEM, document transactions and CrossCAD-IR L3 Wave 1
+        run: uv run --locked pytest -q tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py

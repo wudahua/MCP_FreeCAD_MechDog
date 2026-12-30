@@ -19,7 +19,7 @@ def test_freecad_server_info_reports_crosscad_metadata(monkeypatch) -> None:
     assert payload["cad_backend"] == "freecad"
     assert payload["geometry_kernel"] == "OpenCASCADE"
     assert payload["profiles_supported"] == ["1.4", "1.3", "1.2", "1.1", "1.0"]
-    assert payload["conformance_level"] == "L2"
+    assert payload["conformance_level"] == "L3"
     assert payload["package_version"]
     assert payload["crosscad_ir_version"] != "not_installed"
     assert payload["restricted_mode"] is False
