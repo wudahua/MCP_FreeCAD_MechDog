@@ -1,10 +1,10 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.neka-nat/freecad-mcp",
-  "title": "FreeCAD MCP",
-  "description": "Control FreeCAD from MCP clients: create and edit models, run Python and FEM analyses.",
+  "name": "io.github.wudahua/MCP_FreeCAD_MechDog",
+  "title": "MCP_FreeCAD_MechDog",
+  "description": "MIT Clean-Room FreeCAD MCP server for MechDog & CrossCAD-IR (OpenCASCADE 4th star node).",
   "repository": {
-    "url": "https://github.com/neka-nat/freecad-mcp",
+    "url": "https://github.com/wudahua/MCP_FreeCAD_MechDog",
     "source": "github"
   },
   "version": "0.1.35",

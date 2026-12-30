@@ -32,3 +32,29 @@ def test_freecad_server_info_allowed_in_restricted_mode(monkeypatch) -> None:
     payload = json.loads(reply[0].text)
     assert payload["restricted_mode"] is True
     assert payload["cad_backend"] == "freecad"
+
+
+def test_stdio_handshake_uses_mechdog_server_name() -> None:
+    import asyncio
+    import shutil
+    import sysconfig
+
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    command = shutil.which("freecad-mcp", path=sysconfig.get_path("scripts"))
+    assert command is not None, "Missing freecad-mcp console script in the test environment"
+    params = StdioServerParameters(command=command, args=[], env={"FREECAD_MCP_RESTRICTED": "0"})
+
+    async def handshake() -> tuple[str, set[str]]:
+        with anyio.fail_after(30):
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    init = await session.initialize()
+                    tools = {tool.name for tool in (await session.list_tools()).tools}
+                    return init.serverInfo.name, tools
+
+    server_name, tools = asyncio.run(handshake())
+    assert server_name == "MCP_FreeCAD_MechDog"
+    assert "freecad_server_info" in tools

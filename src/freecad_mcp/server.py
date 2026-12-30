@@ -114,7 +114,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
 
 mcp = FastMCP(
-    "FreeCADMCP",
+    "MCP_FreeCAD_MechDog",
     instructions="FreeCAD integration through the Model Context Protocol",
     lifespan=server_lifespan,
 )
