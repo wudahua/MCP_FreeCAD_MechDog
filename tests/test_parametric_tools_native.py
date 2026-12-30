@@ -75,7 +75,7 @@ def test_incremental_partdesign_modeling_and_l4_edit(tmp_path: Path) -> None:
     names = [p["canonical"] for p in info["parameters"]]
     assert "PadBase.depth" in names and "SkBase.width" in names
     edited = l4_edit_parameter(fc, "PadBase.depth", 0.030, expected_before_m=0.020, output_fcstd=tmp_path / "plate_30.FCStd", freecadcmd=COMMAND)
-    assert edited["ok"] and edited["saved_reloaded"]
+    assert edited["ok"] and edited["saved_reloaded"], edited
     # Volume grows by (80*60 - 25*pi - (9 - 9*pi/4)) * 10
     dv_expected = (4800.0 - 25.0 * math.pi - (9.0 - 9.0 * math.pi / 4.0)) * 10.0 * 1e-9
     assert math.isclose(edited["volume_after_m3"] - edited["volume_before_m3"], dv_expected, rel_tol=1e-5)
