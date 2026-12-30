@@ -54,6 +54,12 @@ jobs:
           repository: wudahua/CrossCAD-IR
           ref: v1.4.0
           path: .crosscad_cache/CrossCAD-IR-1.4.0
+      - name: Checkout CrossCAD-IR main (all 26 handoff packages incl. Profile 1.4.0)
+        uses: actions/checkout@v4
+        with:
+          repository: wudahua/CrossCAD-IR
+          ref: ed5113da1f2407e19f0d82aff7fb1326439980a3
+          path: .crosscad_cache/CrossCAD-IR-main
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -73,6 +79,12 @@ jobs:
           repository: wudahua/CrossCAD-IR
           ref: v1.4.0
           path: .crosscad_cache/CrossCAD-IR-1.4.0
+      - name: Checkout CrossCAD-IR main (all 26 handoff packages incl. Profile 1.4.0)
+        uses: actions/checkout@v4
+        with:
+          repository: wudahua/CrossCAD-IR
+          ref: ed5113da1f2407e19f0d82aff7fb1326439980a3
+          path: .crosscad_cache/CrossCAD-IR-main
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"

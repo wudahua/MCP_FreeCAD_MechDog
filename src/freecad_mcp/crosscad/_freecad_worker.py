@@ -191,10 +191,15 @@ def _build_sketch_wires(
                 p2 = _local_to_world_mm(cx + r * math.cos(a2), cy + r * math.sin(a2), origin_mm, xdir, ydir)
                 open_edges.append(Part.Arc(p1, pm, p2).toShape())
         elif kind == "spline":
-            raw_pts = prim.get("points") or []
+            raw_pts = prim.get("points") or prim.get("through_points") or []
+            if raw_pts and isinstance(raw_pts[0], (int, float)):
+                # Flat [x0, y0, x1, y1, ...] format (e.g., catia_assoc_curved_visor_v14)
+                pairs = [(raw_pts[i], raw_pts[i + 1]) for i in range(0, len(raw_pts) - 1, 2)]
+            else:
+                pairs = [(p[0], p[1]) for p in raw_pts]
             pts = [
                 _local_to_world_mm(float(p[0]), float(p[1]), origin_mm, xdir, ydir)
-                for p in raw_pts
+                for p in pairs
             ]
             bs = Part.BSplineCurve()
             closed = bool(prim.get("closed", False))
@@ -204,6 +209,39 @@ def _build_sketch_wires(
                 closed_wires.append(Part.Wire([edge]))
             else:
                 open_edges.append(edge)
+        elif kind == "ellipse":
+            cx = float(prim.get("cx", 0.0))
+            cy = float(prim.get("cy", 0.0))
+            x1 = float(prim["x1"])
+            y1 = float(prim["y1"])
+            x2 = float(prim["x2"])
+            y2 = float(prim["y2"])
+            c_vec = _local_to_world_mm(cx, cy, origin_mm, xdir, ydir)
+            p1_vec = _local_to_world_mm(x1, y1, origin_mm, xdir, ydir)
+            p2_vec = _local_to_world_mm(x2, y2, origin_mm, xdir, ydir)
+            v1 = p1_vec.sub(c_vec)
+            v2 = p2_vec.sub(c_vec)
+            r1, r2 = v1.Length, v2.Length
+            if r1 >= r2:
+                major_r, minor_r = r1, r2
+                maj_dir = v1
+            else:
+                major_r, minor_r = r2, r1
+                maj_dir = v2
+            maj_dir.normalize()
+            ell = Part.Ellipse(c_vec, major_r, minor_r)
+            # Orient ellipse plane normal and major axis
+            z_ax = _to_vec(normal)
+            y_ax = z_ax.cross(maj_dir)
+            y_ax.normalize()
+            rot = App.Rotation(maj_dir, y_ax, z_ax, "ZXY")
+            ell_edge = ell.toShape()
+            ell_edge.Placement = App.Placement(App.Vector(0, 0, 0), App.Rotation())
+            # Build ellipse directly in local XY then place in world frame
+            local_ell = Part.Ellipse(App.Vector(0, 0, 0), major_r, minor_r)
+            local_edge = local_ell.toShape()
+            local_edge.Placement = App.Placement(c_vec, rot)
+            closed_wires.append(Part.Wire([local_edge]))
         else:
             raise ValueError(f"Unsupported sketch primitive kind: {kind!r}")
 
@@ -299,6 +337,160 @@ def _verify_cylindrical_face_anchor(solid: Part.Shape, anchor: dict[str, Any]) -
         if vtx.distToShape(face)[0] <= 2.0:
             return True
     return False
+
+
+def _match_faces(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[tuple[int, Part.Face]]:
+    matched: list[tuple[int, Part.Face]] = []
+    for anchor in anchors:
+        near = anchor.get("near")
+        if not isinstance(near, list) or len(near) != 3:
+            raise ValueError(f"Invalid face anchor near: {near!r}")
+        pt = App.Vector(float(near[0]) * M_TO_MM, float(near[1]) * M_TO_MM, float(near[2]) * M_TO_MM)
+        vtx = Part.Vertex(pt)
+        want_dir = anchor.get("dir") if isinstance(anchor.get("dir"), list) and len(anchor["dir"]) == 3 else None
+        best: tuple[int, Part.Face] | None = None
+        best_dist = float("inf")
+        for idx, face in enumerate(solid.Faces, 1):
+            if want_dir is not None and "plane" in type(face.Surface).__name__.lower():
+                fn = face.normalAt(0.5 * (face.ParameterRange[0] + face.ParameterRange[1]), 0.5 * (face.ParameterRange[2] + face.ParameterRange[3]))
+                wd = _v_norm((float(want_dir[0]), float(want_dir[1]), float(want_dir[2])))
+                if abs(_v_dot((fn.x, fn.y, fn.z), wd)) < 0.95:
+                    continue
+            dist = vtx.distToShape(face)[0]
+            if dist < best_dist:
+                best_dist = dist
+                best = (idx, face)
+        if best is None or best_dist > 2.0:
+            raise ValueError(f"Face anchor failed to match within 2.0 mm (best_dist={best_dist:.4f}): {anchor}")
+        matched.append(best)
+    return matched
+
+
+def _apply_var_fillet(solid: Part.Shape, node: dict[str, Any]) -> Part.Shape:
+    matched_edges = _match_edges(solid, node.get("edges") or [])
+    tmp = App.newDocument("_VarFilletTmp")
+    try:
+        base = tmp.addObject("Part::Feature", "Base")
+        base.Shape = solid
+        tmp.recompute()
+        edge_specs: list[tuple[int, float, float]] = []
+        for me in matched_edges:
+            edge_idx = None
+            target_edge = None
+            for idx, e in enumerate(base.Shape.Edges, 1):
+                if e.isSame(me) or (
+                    abs(e.Length - me.Length) < 1e-4
+                    and e.CenterOfMass.distanceToPoint(me.CenterOfMass) < 1e-3
+                ):
+                    edge_idx = idx
+                    target_edge = e
+                    break
+            if edge_idx is None or target_edge is None:
+                raise ValueError("Could not map matched edge to Part::Fillet index")
+            p_first = target_edge.valueAt(target_edge.FirstParameter)
+            p_last = target_edge.valueAt(target_edge.LastParameter)
+            if "control_points" in node:
+                cps = node["control_points"]
+                if all(isinstance(cp.get("point"), list) for cp in cps):
+                    def _nearest_r(pt_vec: App.Vector) -> float:
+                        best_r = float(cps[0]["radius"]) * M_TO_MM
+                        best_d = float("inf")
+                        for cp in cps:
+                            cp_v = App.Vector(
+                                float(cp["point"][0]) * M_TO_MM,
+                                float(cp["point"][1]) * M_TO_MM,
+                                float(cp["point"][2]) * M_TO_MM,
+                            )
+                            d = pt_vec.distanceToPoint(cp_v)
+                            if d < best_d:
+                                best_d = d
+                                best_r = float(cp["radius"]) * M_TO_MM
+                        return best_r
+                    r_first = _nearest_r(p_first)
+                    r_last = _nearest_r(p_last)
+                else:
+                    ordered = sorted(cps, key=lambda cp: float(cp["ratio"]))
+                    r_lo = float(ordered[0]["radius"]) * M_TO_MM
+                    r_hi = float(ordered[-1]["radius"]) * M_TO_MM
+                    k_first = (round(p_first.x, 6), round(p_first.y, 6), round(p_first.z, 6))
+                    k_last = (round(p_last.x, 6), round(p_last.y, 6), round(p_last.z, 6))
+                    if k_first <= k_last:
+                        r_first, r_last = r_lo, r_hi
+                    else:
+                        r_first, r_last = r_hi, r_lo
+            else:
+                r_lo = float(node["start_radius"]) * M_TO_MM
+                r_hi = float(node["end_radius"]) * M_TO_MM
+                k_first = (round(p_first.x, 6), round(p_first.y, 6), round(p_first.z, 6))
+                k_last = (round(p_last.x, 6), round(p_last.y, 6), round(p_last.z, 6))
+                if k_first <= k_last:
+                    r_first, r_last = r_lo, r_hi
+                else:
+                    r_first, r_last = r_hi, r_lo
+            edge_specs.append((edge_idx, r_first, r_last))
+        fil = tmp.addObject("Part::Fillet", "VarFil")
+        fil.Base = base
+        fil.Edges = edge_specs
+        tmp.recompute()
+        return _solid_clean(fil.Shape.copy())
+    finally:
+        App.closeDocument(tmp.Name)
+
+
+def _apply_draft(solid: Part.Shape, node: dict[str, Any]) -> Part.Shape:
+    neutral_spec = node["neutral_plane"]
+    pull = _v_norm(tuple(float(c) for c in node["pull_direction"]))
+    angle_deg = math.degrees(float(node["angle"]))
+    matched_faces = _match_faces(solid, node.get("faces") or [])
+    tmp = App.newDocument("_DraftTmp")
+    try:
+        base_feat = tmp.addObject("Part::Feature", "BaseShape")
+        base_feat.Shape = solid
+        tmp.recompute()
+        # Find neutral planar face matching datum or face anchor
+        if "datum" in neutral_spec:
+            dname = str(neutral_spec["datum"])
+            offset_mm = float(neutral_spec.get("offset", 0.0) or 0.0) * M_TO_MM
+            nd = DATUM_NORMALS[dname]
+            target_pt = _v_scale(nd, offset_mm)
+            neutral_idx = None
+            neutral_normal = nd
+            for idx, f in enumerate(base_feat.Shape.Faces, 1):
+                if "plane" not in type(f.Surface).__name__.lower():
+                    continue
+                fn = f.normalAt(0.5 * (f.ParameterRange[0] + f.ParameterRange[1]), 0.5 * (f.ParameterRange[2] + f.ParameterRange[3]))
+                if abs(_v_dot((fn.x, fn.y, fn.z), nd)) > 0.99:
+                    d_plane = abs(_v_dot((f.CenterOfMass.x - target_pt[0], f.CenterOfMass.y - target_pt[1], f.CenterOfMass.z - target_pt[2]), nd))
+                    if d_plane < 1e-3:
+                        neutral_idx = idx
+                        neutral_normal = (fn.x, fn.y, fn.z)
+                        break
+            if neutral_idx is None:
+                raise ValueError(f"Draft neutral datum plane not coplanar with any face: {neutral_spec}")
+            ref_plane_normal = nd
+        else:
+            nf = _match_faces(base_feat.Shape, [neutral_spec])[0]
+            neutral_idx = nf[0]
+            f = nf[1]
+            fn = f.normalAt(0.5 * (f.ParameterRange[0] + f.ParameterRange[1]), 0.5 * (f.ParameterRange[2] + f.ParameterRange[3]))
+            ref_plane_normal = (fn.x, fn.y, fn.z)
+
+        body = tmp.addObject("PartDesign::Body", "DraftBody")
+        body.BaseFeature = base_feat
+        tmp.recompute()
+        dr = body.newObject("PartDesign::Draft", "DraftOp")
+        dr.Base = (base_feat, [f"Face{idx}" for idx, _ in matched_faces])
+        dr.NeutralPlane = (base_feat, [f"Face{neutral_idx}"])
+        dr.Angle = angle_deg
+        # Determine direction: moving along +pull away from neutral plane tapers inward
+        dr.Reversed = _v_dot(pull, ref_plane_normal) < 0.0
+        tmp.recompute()
+        if dr.Shape.isNull() or dr.Shape.Volume <= 0:
+            raise ValueError("PartDesign::Draft produced empty shape")
+        # Sanity check: inward taper reduces volume near +pull side
+        return _solid_clean(dr.Shape.copy())
+    finally:
+        App.closeDocument(tmp.Name)
 
 
 def _rotation_axis_from_spec(axis_spec: dict[str, Any]) -> tuple[App.Vector, App.Vector]:
@@ -565,6 +757,37 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             shell = path_wires[0].makePipeShell(prof_wires, False, True)
             surfaces[nid] = (shell, (0.0, 0.0, 1.0))
 
+        elif ntype == "trim_surface":
+            from BOPTools import SplitAPI
+
+            src_id = str((node.get("surface_bodies") or [""])[0])
+            tool_id = str(node["trim_tool"])
+            surf, surf_norm = surfaces[src_id]
+            tool_surf, _ = surfaces[tool_id]
+            sliced = SplitAPI.slice(surf, [tool_surf], "Standard", 1e-4)
+            faces = list(sliced.Faces)
+            if not faces:
+                raise ValueError(f"trim_surface {nid!r} produced no split faces")
+            pick_pts = [
+                App.Vector(float(p[0]) * M_TO_MM, float(p[1]) * M_TO_MM, float(p[2]) * M_TO_MM)
+                for p in (node.get("pick_points") or [])
+            ]
+            mode = str(node.get("keep_or_remove", "keep" if node.get("keep", True) else "remove"))
+            picked_indices: set[int] = set()
+            for pp in pick_pts:
+                vtx = Part.Vertex(pp)
+                best_i = min(range(len(faces)), key=lambda i: vtx.distToShape(faces[i])[0])
+                picked_indices.add(best_i)
+            kept = (
+                [faces[i] for i in range(len(faces)) if i in picked_indices]
+                if mode == "keep"
+                else [faces[i] for i in range(len(faces)) if i not in picked_indices]
+            )
+            if not kept:
+                raise ValueError(f"trim_surface {nid!r} kept zero faces")
+            result_surf = kept[0] if len(kept) == 1 else Part.makeShell(kept)
+            surfaces[nid] = (result_surf, surf_norm)
+
         elif ntype == "thicken":
             sf_id = str(node["surface"])
             face, _ = surfaces[sf_id]
@@ -572,16 +795,149 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             side = str(node.get("side", "side1"))
             if side == "both":
                 # D6: side="both" => T each side, total 2T
-                s1 = face.makeOffsetShape(t_mm, 1e-3, fill=True)
-                s2 = face.makeOffsetShape(-t_mm, 1e-3, fill=True)
-                tool = _solid_clean(s1.fuse(s2))
+                s_neg = face.makeOffsetShape(-t_mm, 1e-4, fill=False)
+                tool = _solid_clean(s_neg.makeOffsetShape(2.0 * t_mm, 1e-4, fill=True))
             elif side == "side2":
-                tool = _solid_clean(face.makeOffsetShape(-t_mm, 1e-3, fill=True))
+                tool = _solid_clean(face.makeOffsetShape(-t_mm, 1e-4, fill=True))
             else:
-                tool = _solid_clean(face.makeOffsetShape(t_mm, 1e-3, fill=True))
+                tool = _solid_clean(face.makeOffsetShape(t_mm, 1e-4, fill=True))
             bodies[nid] = tool
             if active_solid is None:
                 active_solid = tool
+
+        elif ntype == "var_fillet":
+            if active_solid is None:
+                raise ValueError(f"var_fillet {nid!r} has no active solid")
+            active_solid = _apply_var_fillet(active_solid, node)
+            bodies[nid] = active_solid
+
+        elif ntype == "loft":
+            prof_ids = [str(pid) for pid in (node.get("profiles") or [])]
+            wires = [sketches[pid][0][0] for pid in prof_ids]
+            tool = _solid_clean(Part.makeLoft(wires, True, False))
+            bodies[nid] = tool
+            feature_tools[nid] = ("boss", [tool])
+            if active_solid is None or bool(node.get("merge_result", True)) is False:
+                if active_solid is None:
+                    active_solid = tool
+            else:
+                active_solid = _solid_clean(active_solid.fuse(tool))
+
+        elif ntype == "shell":
+            if active_solid is None:
+                raise ValueError(f"shell {nid!r} has no active solid")
+            t_mm = float(node["thickness"]) * M_TO_MM
+            rem = [f for _, f in _match_faces(active_solid, node.get("remove_faces") or [])]
+            active_solid = _solid_clean(active_solid.makeThickness(rem, -t_mm, 1e-3))
+            bodies[nid] = active_solid
+
+        elif ntype == "draft":
+            if active_solid is None:
+                raise ValueError(f"draft {nid!r} has no active solid")
+            active_solid = _apply_draft(active_solid, node)
+            bodies[nid] = active_solid
+
+        elif ntype == "rib":
+            if active_solid is None:
+                raise ValueError(f"rib {nid!r} has no active solid")
+            sk_id = str(node["sketch"])
+            sk_node = nodes_by_id[sk_id]
+            wires, frame = sketches[sk_id]
+            origin_mm, xdir, ydir, normal = frame
+            t_mm = float(node["thickness"]) * M_TO_MM
+            direction_mode = str(node.get("direction", "normal_to_sketch"))
+            thickness_side = str(node.get("thickness_side", "both"))
+            if node.get("symmetric"):
+                thickness_side = "both"
+            bb = active_solid.BoundBox
+            span = _shape_span(active_solid) * 2.0
+
+            if direction_mode == "normal_to_sketch":
+                # Offset each line edge in-plane laterally by t_mm
+                edge = wires[0].Edges[0]
+                p0 = edge.valueAt(edge.FirstParameter)
+                p1 = edge.valueAt(edge.LastParameter)
+                ev = p1.sub(p0)
+                ev.normalize()
+                nvec = _to_vec(normal)
+                lat = nvec.cross(ev)
+                lat.normalize()
+                if thickness_side == "both":
+                    off_pos, off_neg = 0.5 * t_mm, -0.5 * t_mm
+                else:
+                    tdir = node.get("thickness_direction")
+                    if isinstance(tdir, list) and len(tdir) == 3:
+                        tv = _to_vec(_v_norm((float(tdir[0]), float(tdir[1]), float(tdir[2]))))
+                        if tv.dot(lat) < 0:
+                            lat = lat * -1.0
+                    elif thickness_side == "side2":
+                        lat = lat * -1.0
+                    off_pos, off_neg = t_mm, 0.0
+                c0 = p0.add(lat * off_neg)
+                c1 = p1.add(lat * off_neg)
+                c2 = p1.add(lat * off_pos)
+                c3 = p0.add(lat * off_pos)
+                strip = Part.Face(Part.makePolygon([c0, c1, c2, c3, c0]))
+                rib_tool = _solid_clean(strip.extrude(_to_vec(_v_scale(normal, -span))))
+                # Clip cleanly to inside the active solid's interior cavity using bounding box envelope
+                # First find bottom floor Z (along normal) by keeping only material below sketch plane inside envelope
+                rib_box = active_solid.BoundBox
+                env = Part.makeBox(
+                    rib_box.XLength,
+                    rib_box.YLength,
+                    rib_box.ZLength,
+                    App.Vector(rib_box.XMin, rib_box.YMin, rib_box.ZMin),
+                )
+                rib_tool = _solid_clean(rib_tool.common(env))
+            else:
+                mdir = _v_norm(tuple(float(c) for c in node["material_direction"]))
+                edge = wires[0].Edges[0]
+                p0 = edge.valueAt(edge.FirstParameter)
+                p1 = edge.valueAt(edge.LastParameter)
+                if thickness_side == "both":
+                    s0 = -0.5 * t_mm
+                    thk = t_mm
+                elif thickness_side == "side2":
+                    s0 = -t_mm
+                    thk = t_mm
+                else:
+                    s0 = 0.0
+                    thk = t_mm
+                base_edge = Part.makeLine(p0, p1)
+                face = base_edge.extrude(_to_vec(_v_scale(mdir, span)))
+                face.translate(_to_vec(_v_scale(normal, s0)))
+                rib_tool = _solid_clean(face.extrude(_to_vec(_v_scale(normal, thk))))
+                rib_box = active_solid.BoundBox
+                env = Part.makeBox(
+                    rib_box.XLength,
+                    rib_box.YLength,
+                    rib_box.ZLength,
+                    App.Vector(rib_box.XMin, rib_box.YMin, rib_box.ZMin),
+                )
+                rib_tool = _solid_clean(rib_tool.common(env))
+
+            active_solid = _solid_clean(active_solid.fuse(rib_tool))
+            bodies[nid] = active_solid
+
+        elif ntype == "mirror_body":
+            plane_spec = node["plane"]
+            dname = str(plane_spec.get("datum", "front"))
+            offset_mm = float(plane_spec.get("offset", 0.0) or 0.0) * M_TO_MM
+            nd = DATUM_NORMALS[dname]
+            origin_v = _to_vec(_v_scale(nd, offset_mm))
+            normal_v = _to_vec(nd)
+            merge = bool(node.get("merge_solids", node.get("merge", False)))
+            mirrored_list: list[Part.Shape] = []
+            for bid in node.get("bodies") or []:
+                src_body = bodies[str(bid)]
+                m_body = _solid_clean(src_body.mirror(origin_v, normal_v))
+                if merge:
+                    active_solid = _solid_clean(src_body.fuse(m_body))
+                else:
+                    mirrored_list.append(m_body)
+            if not merge and mirrored_list:
+                active_solid = mirrored_list[0]
+            bodies[nid] = active_solid
 
         elif ntype == "combine":
             main_id = str(node["main_body"])

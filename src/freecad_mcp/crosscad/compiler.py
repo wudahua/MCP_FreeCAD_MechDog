@@ -123,6 +123,8 @@ def replay_handoff_package(
     *,
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
+    tier: str = "core_strict",
+    approximated: bool = False,
 ) -> dict[str, Any]:
     """Replay a CrossCAD-IR handoff package and compare against its ``baseline.json``."""
     pkg = Path(package_dir).resolve()
@@ -147,10 +149,14 @@ def replay_handoff_package(
             "compile": compiled,
             "compare": None,
         }
-    cmp_res = compare_against_baseline(expected, compiled["baseline"])
+    cmp_res = compare_against_baseline(
+        expected, compiled["baseline"], tier=tier, approximated=approximated
+    )
+    ok_verdicts = ("PASS_CORE_STRICT", "PASS_APPROXIMATED") if (tier == "approximated" or approximated) else ("PASS_CORE_STRICT",)
     return {
         "package": pkg.name,
-        "ok": cmp_res["verdict"] == "PASS_CORE_STRICT",
+        "ok": cmp_res["verdict"] in ok_verdicts,
+        "expected": expected,
         "compile": compiled,
         "compare": cmp_res,
     }
