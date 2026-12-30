@@ -489,10 +489,19 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
 
 def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None) -> dict[str, Any]:
     shape = body.Shape
-    errored = [
-        o.Name for o in doc.Objects
+    errored_objs = [
+        o for o in doc.Objects
         if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])
     ]
+    errored = [o.Name for o in errored_objs]
+    errored_details = {
+        o.Name: (
+            o.getStatusString()
+            if hasattr(o, "getStatusString")
+            else str(getattr(o, "State", []))
+        )
+        for o in errored_objs
+    }
     solids = list(shape.Solids) if (shape is not None and not shape.isNull()) else []
     if shape is None or shape.isNull() or not solids:
         return {
@@ -505,6 +514,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
             "topology": {"solids": 0, "faces": 0, "edges": 0, "vertices": 0},
             "is_valid": True,
             "errored_objects": errored,
+            "errored_details": errored_details,
             "feature_tree": [{"name": f.Name, "type": f.TypeId} for f in getattr(body, "Group", [])],
             "assertions_passed": not expect,
             "assertion_failures": ["body has no solid geometry yet"] if expect else [],
@@ -564,6 +574,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
         },
         "is_valid": bool(shape.isValid()),
         "errored_objects": errored,
+        "errored_details": errored_details,
         "feature_tree": tree,
     }
 
@@ -709,15 +720,26 @@ def run_modeling_job(job_path: str) -> None:
         for step in job["steps"]:
             step_results.append(apply_step(doc, step))
         doc.recompute()
-        errored = [
-            o.Name for o in doc.Objects
+        errored_objs = [
+            o for o in doc.Objects
             if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])
         ]
+        errored = [o.Name for o in errored_objs]
         if errored:
+            errored_details = {
+                o.Name: (
+                    o.getStatusString()
+                    if hasattr(o, "getStatusString")
+                    else str(getattr(o, "State", []))
+                )
+                for o in errored_objs
+            }
             payload = {
                 "ok": False,
                 "error": f"Feature regeneration failed on objects: {errored}",
                 "errored_objects": errored,
+                "errored_details": errored_details,
+                "freecad_version": ".".join(App.Version()[:3]),
                 "steps": step_results,
             }
             out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

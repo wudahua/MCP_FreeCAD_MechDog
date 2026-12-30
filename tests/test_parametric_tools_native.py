@@ -38,7 +38,7 @@ def test_incremental_partdesign_modeling_and_l4_edit(tmp_path: Path) -> None:
         freecadcmd=COMMAND,
     )["ok"]
     r_pad = pad(fc, "SkBase", 20.0, name="PadBase", expect={"volume_mm3": 96000.0}, freecadcmd=COMMAND)
-    assert r_pad["ok"], r_pad
+    assert r_pad["ok"], json.dumps(r_pad, ensure_ascii=False)
 
     # Attach hole sketch to datum XY_Plane (TNP-immune across FreeCAD 1.1.x and 26.x)
     assert create_sketch(
@@ -57,7 +57,7 @@ def test_incremental_partdesign_modeling_and_l4_edit(tmp_path: Path) -> None:
         expect={"volume_mm3": 96000.0 - math.pi * 25.0 * 20.0},
         freecadcmd=COMMAND,
     )
-    assert r_pkt["ok"], r_pkt
+    assert r_pkt["ok"], json.dumps(r_pkt, ensure_ascii=False)
 
     r_fil = fillet_chamfer(
         fc,
@@ -67,17 +67,17 @@ def test_incremental_partdesign_modeling_and_l4_edit(tmp_path: Path) -> None:
         name="FilCorner",
         freecadcmd=COMMAND,
     )
-    assert r_fil["ok"], r_fil
+    assert r_fil["ok"], json.dumps(r_fil, ensure_ascii=False)
     m = measure_body(fc, freecadcmd=COMMAND)
-    assert m["ok"] and m["metrics"]["is_valid"] and m["metrics"]["topology"]["solids"] == 1
+    assert m["ok"] and m["metrics"]["is_valid"] and m["metrics"]["topology"]["solids"] == 1, json.dumps(m, ensure_ascii=False)
 
     # Seamlessly L4-editable by CrossCAD-IR cold-start tool!
     info = inspect_editable_parameters(fc, freecadcmd=COMMAND)
-    assert info["ok"]
+    assert info["ok"], json.dumps(info, ensure_ascii=False)
     names = [p["canonical"] for p in info["parameters"]]
     assert "PadBase.depth" in names and "SkBase.width" in names
     edited = l4_edit_parameter(fc, "PadBase.depth", 0.030, expected_before_m=0.020, output_fcstd=tmp_path / "plate_30.FCStd", freecadcmd=COMMAND)
-    assert edited["ok"] and edited["saved_reloaded"], edited
+    assert edited["ok"] and edited["saved_reloaded"], json.dumps(edited, ensure_ascii=False)
     # Volume grows by (80*60 - 25*pi - (9 - 9*pi/4)) * 10
     dv_expected = (4800.0 - 25.0 * math.pi - (9.0 - 9.0 * math.pi / 4.0)) * 10.0 * 1e-9
     assert math.isclose(edited["volume_after_m3"] - edited["volume_before_m3"], dv_expected, rel_tol=1e-5)
@@ -111,7 +111,7 @@ def test_build_revolved_flanged_shaft_with_expect_and_export(tmp_path: Path) -> 
         expect={"volume_mm3": expected_vol, "solids": 1},
         freecadcmd=COMMAND,
     )
-    assert res["ok"], res
+    assert res["ok"], json.dumps(res, ensure_ascii=False)
     assert step_out.is_file() and step_out.stat().st_size > 100
     assert stl_out.is_file() and stl_out.stat().st_size > 100
 
@@ -131,16 +131,16 @@ def test_counterbore_hole_thickness_shell_and_pipe(tmp_path: Path) -> None:
             {"op": "create_body"},
             {"op": "create_sketch", "name": "SkB", "primitives": [{"kind": "rectangle", "width": 50, "height": 50}]},
             {"op": "pad", "sketch": "SkB", "length_mm": 20},
-            {"op": "create_sketch", "name": "SkH", "plane": "XY_Plane", "primitives": [{"kind": "circle", "diameter": 8}]},
+            {"op": "create_sketch", "name": "SkH", "face_near_mm": [0, 0, 20], "primitives": [{"kind": "circle", "diameter": 8}]},
             {
                 "op": "hole", "sketch": "SkH", "diameter_mm": 8, "through": True,
-                "counterbore_diameter_mm": 14, "counterbore_depth_mm": 5, "reversed": True,
+                "counterbore_diameter_mm": 14, "counterbore_depth_mm": 5, "reversed": False,
             },
         ],
         expect={"volume_mm3": expected_cb},
         freecadcmd=COMMAND,
     )
-    assert rh["ok"], rh
+    assert rh["ok"], json.dumps(rh, ensure_ascii=False)
 
     # Shell thickness
     fc_s = tmp_path / "shell.FCStd"
@@ -155,7 +155,7 @@ def test_counterbore_hole_thickness_shell_and_pipe(tmp_path: Path) -> None:
         expect={"volume_mm3": 50 * 50 * 20 - 44 * 44 * 17},
         freecadcmd=COMMAND,
     )
-    assert rs["ok"], rs
+    assert rs["ok"], json.dumps(rs, ensure_ascii=False)
 
     # AdditivePipe sweep
     fc_p = tmp_path / "pipe.FCStd"
@@ -170,7 +170,7 @@ def test_counterbore_hole_thickness_shell_and_pipe(tmp_path: Path) -> None:
         expect={"volume_mm3": math.pi * 25.0 * 40.0},
         freecadcmd=COMMAND,
     )
-    assert rp["ok"], rp
+    assert rp["ok"], json.dumps(rp, ensure_ascii=False)
 
 
 def test_assemble_parts_and_clash_detection(tmp_path: Path) -> None:
@@ -185,7 +185,7 @@ def test_assemble_parts_and_clash_detection(tmp_path: Path) -> None:
         expect={"volume_mm3": 8000.0},
         freecadcmd=COMMAND,
     )
-    assert r_cube["ok"], r_cube
+    assert r_cube["ok"], json.dumps(r_cube, ensure_ascii=False)
 
     # Disjoint cubes: 30 mm apart -> zero clash
     ok_asm = assemble_parts(

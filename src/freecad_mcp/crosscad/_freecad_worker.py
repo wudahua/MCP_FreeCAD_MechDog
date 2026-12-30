@@ -1584,6 +1584,15 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
         errored = [o.Name for o in doc.Objects if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])]
         new_res = doc.getObject(res_name)
         if errored or new_res is None or new_res.Shape.isNull() or new_res.Shape.Volume <= 0:
+            errored_details = {
+                o.Name: (
+                    o.getStatusString()
+                    if hasattr(o, "getStatusString")
+                    else str(getattr(o, "State", []))
+                )
+                for o in doc.Objects
+                if o.Name in errored
+            }
             payload = {
                 "ok": False,
                 "write_called": True,
@@ -1592,6 +1601,14 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
                 "matched_parameter": target["canonical"],
                 "readback_before_m": readback_before_m,
                 "errored_objects": errored,
+                "errored_details": errored_details,
+                "res_name": res_name,
+                "res_volume_mm3": (
+                    float(new_res.Shape.Volume)
+                    if (new_res is not None and not new_res.Shape.isNull())
+                    else None
+                ),
+                "freecad_version": ".".join(App.Version()[:3]),
                 "previous_file_preserved": True,
                 "saved_reloaded": False,
                 "fcstd_path": fcstd_path,
