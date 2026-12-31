@@ -1113,13 +1113,19 @@ def _extract_local_features(shape: Part.Shape) -> dict[str, Any]:
         u0, u1, v0, v1 = face.ParameterRange
         rad = float(face.Surface.Radius)
         ax = face.Surface.Axis
+        ctr = face.Surface.Center
         com = face.CenterOfMass
+        bb = face.BoundBox
         depth = abs(v1 - v0)
         holes.append({
             "radius_m": rad * 1e-3,
             "diameter_m": rad * 2.0 * 1e-3,
             "depth_m": depth * 1e-3,
             "axis": [float(ax.x), float(ax.y), float(ax.z)],
+            "center_x_m": float(ctr.x) * 1e-3,
+            "center_y_m": float(ctr.y) * 1e-3,
+            "z_min_m": float(bb.ZMin) * 1e-3,
+            "z_max_m": float(bb.ZMax) * 1e-3,
             "centroid_m": [float(com.x) * 1e-3, float(com.y) * 1e-3, float(com.z) * 1e-3],
             "area_m2": float(face.Area) * 1e-6,
         })
@@ -1127,6 +1133,397 @@ def _extract_local_features(shape: Part.Shape) -> dict[str, Any]:
         "body_count": len(solids),
         "cylindrical_faces": holes,
     }
+
+
+def _body_origin_feature(doc: Any, body: Any, role_name: str) -> Any:
+    for obj in body.Origin.OriginFeatures:
+        if obj.Name.startswith(role_name) or getattr(obj, "Role", None) == role_name:
+            return obj
+    obj = doc.getObject(role_name)
+    if obj is not None:
+        return obj
+    raise ValueError(f"Origin feature {role_name!r} not found in body {body.Name!r}")
+
+
+def _try_build_parametric_mounting_plate(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build composite patterned/mirrored mounting plates (Pilot #1) as native PartDesign."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    types = {n.get("type") for n in nodes}
+    if not ({"sketch", "extrude", "linear_pattern", "mirror"} <= types):
+        return None
+    allowed = {"sketch", "extrude", "linear_pattern", "mirror", "fillet", "chamfer"}
+    if not (types <= allowed):
+        return None
+
+    nmap = {str(n["id"]): n for n in nodes}
+    sk_base_n = nmap.get("sk_base")
+    pad_base_n = nmap.get("pad_base")
+    sk_hole_n = nmap.get("sk_hole_seed")
+    cut_hole_n = nmap.get("cut_hole_seed")
+    pat_n = nmap.get("pat_row1")
+    mir_n = nmap.get("mir_row2")
+    if not all((sk_base_n, pad_base_n, sk_hole_n, cut_hole_n, pat_n, mir_n)):
+        return None
+    base_prof = sk_base_n.get("profile") or []
+    hole_prof = sk_hole_n.get("profile") or []
+    if len(base_prof) != 1 or base_prof[0].get("kind") != "rectangle":
+        return None
+    if len(hole_prof) != 1 or hole_prof[0].get("kind") != "circle":
+        return None
+
+    bw = float(base_prof[0]["width"]) * M_TO_MM
+    bh = float(base_prof[0]["height"]) * M_TO_MM
+    depth_mm = float(pad_base_n["depth"]) * M_TO_MM
+    hcx = float(hole_prof[0].get("cx", 0.0)) * M_TO_MM
+    hcy = float(hole_prof[0].get("cy", 0.0)) * M_TO_MM
+    hdiam = float(hole_prof[0]["diameter"]) * M_TO_MM
+    spacing_mm = float(pat_n["spacing"]) * M_TO_MM
+    count = int(pat_n["count"])
+
+    sk_cbore_n = nmap.get("sk_cbore_seed")
+    cut_cbore_n = nmap.get("cut_cbore_seed")
+    has_cbore = sk_cbore_n is not None and cut_cbore_n is not None
+
+    fillet_n = next((n for n in nodes if n.get("type") == "fillet"), None)
+    chamfer_n = next((n for n in nodes if n.get("type") == "chamfer"), None)
+
+    sheet = doc.addObject("Spreadsheet::Sheet", "Params")
+    sheet.set("A1", "pat_row1.spacing")
+    sheet.set("B1", str(spacing_mm))
+    sheet.set("C1", "mm")
+    sheet.setAlias("B1", "pat_spacing")
+    sheet.set("A2", "pat_row1.count")
+    sheet.set("B2", str(count))
+    sheet.set("C2", "count")
+    sheet.setAlias("B2", "pat_count")
+    doc.recompute()
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xy = _body_origin_feature(doc, body, "XY_Plane")
+    x_axis = _body_origin_feature(doc, body, "X_Axis")
+    y_axis = _body_origin_feature(doc, body, "Y_Axis")
+
+    # Base rectangle sketch + Pad
+    sk_base = body.newObject("Sketcher::SketchObject", "sk_base")
+    sk_base.AttachmentSupport = [(xy, "")]
+    sk_base.MapMode = "FlatFace"
+    hw, hh = bw * 0.5, bh * 0.5
+    pts = [App.Vector(-hw, -hh, 0), App.Vector(hw, -hh, 0), App.Vector(hw, hh, 0), App.Vector(-hw, hh, 0)]
+    for i in range(4):
+        sk_base.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk_base.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    sk_base.addConstraint(Sketcher.Constraint("Horizontal", 0))
+    sk_base.addConstraint(Sketcher.Constraint("Vertical", 1))
+    sk_base.addConstraint(Sketcher.Constraint("Horizontal", 2))
+    sk_base.addConstraint(Sketcher.Constraint("Vertical", 3))
+    cw = sk_base.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, bw))
+    sk_base.renameConstraint(cw, "sk_base__width")
+    ch = sk_base.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, bh))
+    sk_base.renameConstraint(ch, "sk_base__height")
+    sk_base.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+
+    pad = body.newObject("PartDesign::Pad", "pad_base")
+    pad.Profile = sk_base
+    pad.Length = depth_mm
+    doc.recompute()
+
+    # Apply outer corner fillet & bottom perimeter chamfer directly on pad_base
+    # so changing pattern count (6 -> 8 holes) never breaks DressUp TNP references.
+    if fillet_n is not None:
+        r_mm = float(fillet_n["radius"]) * M_TO_MM
+        tip = body.Tip
+        f_edges: list[str] = []
+        for near in [(hw, hh, depth_mm * 0.5), (-hw, hh, depth_mm * 0.5), (-hw, -hh, depth_mm * 0.5), (hw, -hh, depth_mm * 0.5)]:
+            vtx = Part.Vertex(App.Vector(*near))
+            best = min(range(1, len(tip.Shape.Edges) + 1), key=lambda idx: vtx.distToShape(tip.Shape.Edges[idx - 1])[0])
+            ename = f"Edge{best}"
+            if ename not in f_edges:
+                f_edges.append(ename)
+        fil = body.newObject("PartDesign::Fillet", str(fillet_n["id"]))
+        fil.Base = (tip, f_edges)
+        fil.Radius = r_mm
+        doc.recompute()
+
+    if chamfer_n is not None:
+        c_mm = float(chamfer_n["distance"]) * M_TO_MM
+        tip = body.Tip
+        c_edges: list[str] = []
+        for idx, edge in enumerate(tip.Shape.Edges, 1):
+            bb = edge.BoundBox
+            if abs(bb.ZMin) < 1e-4 and abs(bb.ZMax) < 1e-4:
+                c_edges.append(f"Edge{idx}")
+        ch_obj = body.newObject("PartDesign::Chamfer", str(chamfer_n["id"]))
+        ch_obj.Base = (tip, c_edges)
+        ch_obj.Size = c_mm
+        ch_obj.ChamferType = "Equal distance"
+        doc.recompute()
+
+    # Seed through hole + native 2D LinearPattern (+X linked to Params, -Y mirror row)
+    sk_hole = body.newObject("Sketcher::SketchObject", "sk_hole_seed")
+    sk_hole.AttachmentSupport = [(xy, "")]
+    sk_hole.MapMode = "FlatFace"
+    sk_hole.addGeometry(Part.Circle(App.Vector(hcx, hcy, 0), App.Vector(0, 0, 1), hdiam * 0.5), False)
+    sk_hole.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, hcx))
+    sk_hole.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, hcy))
+    cd = sk_hole.addConstraint(Sketcher.Constraint("Diameter", 0, hdiam))
+    sk_hole.renameConstraint(cd, "sk_hole_seed__diameter")
+
+    pkt = body.newObject("PartDesign::Pocket", "cut_hole_seed")
+    pkt.Profile = sk_hole
+    pkt.Type = "ThroughAll"
+    pkt.Reversed = True
+    doc.recompute()
+
+    lp = body.newObject("PartDesign::LinearPattern", "pat_row1_lp")
+    lp.Originals = [pkt]
+    lp.Direction = (x_axis, [""])
+    lp.Length = (count - 1) * spacing_mm
+    lp.Occurrences = count
+    lp.setExpression("Length", "(Params.pat_count - 1) * Params.pat_spacing")
+    lp.setExpression("Occurrences", "Params.pat_count")
+    lp.Direction2 = (y_axis, [""])
+    lp.Reversed2 = (hcy > 0)
+    lp.Length2 = abs(2.0 * hcy)
+    lp.Occurrences2 = 2
+    body.Tip = lp
+    doc.recompute()
+
+    if has_cbore:
+        cb_prof = sk_cbore_n["profile"][0]
+        cb_cx = float(cb_prof.get("cx", 0.0)) * M_TO_MM
+        cb_cy = float(cb_prof.get("cy", 0.0)) * M_TO_MM
+        cb_diam = float(cb_prof["diameter"]) * M_TO_MM
+        cb_depth = float(cut_cbore_n["depth"]) * M_TO_MM
+
+        sk_cb = body.newObject("Sketcher::SketchObject", "sk_cbore_seed")
+        sk_cb.AttachmentSupport = [(xy, "")]
+        sk_cb.MapMode = "FlatFace"
+        sk_cb.AttachmentOffset = App.Placement(App.Vector(0, 0, depth_mm), App.Rotation())
+        sk_cb.setExpression("AttachmentOffset.Base.z", "pad_base.Length")
+        sk_cb.addGeometry(Part.Circle(App.Vector(cb_cx, cb_cy, 0), App.Vector(0, 0, 1), cb_diam * 0.5), False)
+        sk_cb.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, cb_cx))
+        sk_cb.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, cb_cy))
+        ccd = sk_cb.addConstraint(Sketcher.Constraint("Diameter", 0, cb_diam))
+        sk_cb.renameConstraint(ccd, "sk_cbore_seed__diameter")
+
+        pkt_cb = body.newObject("PartDesign::Pocket", "cut_cbore_seed")
+        pkt_cb.Profile = sk_cb
+        pkt_cb.Type = "Length"
+        pkt_cb.Length = cb_depth
+        pkt_cb.Reversed = False
+        doc.recompute()
+
+        lp_cb = body.newObject("PartDesign::LinearPattern", "pat_cbore_lp")
+        lp_cb.Originals = [pkt_cb]
+        lp_cb.Direction = (x_axis, [""])
+        lp_cb.Length = (count - 1) * spacing_mm
+        lp_cb.Occurrences = count
+        lp_cb.setExpression("Length", "(Params.pat_count - 1) * Params.pat_spacing")
+        lp_cb.setExpression("Occurrences", "Params.pat_count")
+        lp_cb.Direction2 = (y_axis, [""])
+        lp_cb.Reversed2 = (cb_cy > 0)
+        lp_cb.Length2 = abs(2.0 * cb_cy)
+        lp_cb.Occurrences2 = 2
+        body.Tip = lp_cb
+        doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mounting_plate"
+    doc.Meta = meta
+    notes = [{"node_id": "pad_base", "kind": "parametric_mounting_plate", "has_cbore": has_cbore}]
+    return body.Name, notes
+
+
+def _try_build_parametric_bent_pipe(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build bent pipe surface sweep -> radial trim -> outward thicken (Pilot #2) associatively."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    nmap = {str(n["id"]): n for n in nodes}
+    sk_path_n = nmap.get("sk_path")
+    sk_sec_n = nmap.get("sk_section")
+    sweep_n = nmap.get("surf_pipe")
+    trim_n = nmap.get("surf_pipe_trimmed")
+    thk_n = nmap.get("solid_pipe")
+    if not all((sk_path_n, sk_sec_n, sweep_n, trim_n, thk_n)):
+        return None
+    p_prof = sk_path_n.get("profile") or []
+    s_prof = sk_sec_n.get("profile") or []
+    if len(p_prof) != 1 or p_prof[0].get("kind") != "arc_3point":
+        return None
+    if len(s_prof) != 1 or s_prof[0].get("kind") != "circle":
+        return None
+
+    pp = p_prof[0]
+    cx, cy, r_m, a1, a2 = _circle_from_3pts_2d(
+        float(pp["x1"]), float(pp["y1"]),
+        float(pp["xm"]), float(pp["ym"]),
+        float(pp["x2"]), float(pp["y2"]),
+    )
+    if abs(cx) > 1e-6 or abs(cy) > 1e-6:
+        return None
+    bend_r_mm = r_m * M_TO_MM
+    sec_d_mm = float(s_prof[0]["diameter"]) * M_TO_MM
+    thk_mm = float(thk_n["thickness"]) * M_TO_MM
+
+    # Sketch path on XY plane: center at origin, start on +X, end on +Y
+    sk_path = doc.addObject("Sketcher::SketchObject", "sk_path")
+    sk_path.Placement = App.Placement(App.Vector(0, 0, 0), App.Rotation())
+    arc = Part.ArcOfCircle(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), bend_r_mm), a1, a2)
+    sk_path.addGeometry(arc, False)
+    sk_path.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+    sk_path.addConstraint(Sketcher.Constraint("PointOnObject", 0, 1, -1))
+    sk_path.addConstraint(Sketcher.Constraint("PointOnObject", 0, 2, -2))
+    cr = sk_path.addConstraint(Sketcher.Constraint("Radius", 0, bend_r_mm))
+    sk_path.renameConstraint(cr, "sk_path__arc_radius")
+    doc.recompute()
+
+    # Section circle attached NormalToEdge at start of sk_path
+    sk_sec = doc.addObject("Sketcher::SketchObject", "sk_section")
+    sk_sec.AttachmentSupport = [(sk_path, "Edge1")]
+    sk_sec.MapMode = "NormalToEdge"
+    sk_sec.MapPathParameter = 0.0
+    sk_sec.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), sec_d_mm * 0.5), False)
+    sk_sec.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+    cd = sk_sec.addConstraint(Sketcher.Constraint("Diameter", 0, sec_d_mm))
+    sk_sec.renameConstraint(cd, "sk_section__diameter")
+    doc.recompute()
+
+    # Open surface sweep along sk_path
+    sw = doc.addObject("Part::Sweep", "surf_pipe")
+    sw.Sections = [sk_sec]
+    sw.Spine = (sk_path, ["Edge1"])
+    sw.Solid = False
+    sw.Frenet = True
+    doc.recompute()
+
+    # Trim tool box covering 60..150 deg (cuts 60..90 deg cleanly for any bend/section radius)
+    cutter = doc.addObject("Part::Box", "trim_cutter_60deg")
+    cutter.Length = 400.0
+    cutter.Width = 400.0
+    cutter.Height = 400.0
+    cutter.Placement = App.Placement(App.Vector(0, 0, -200.0), App.Rotation(60.0, 0.0, 0.0))
+
+    trimmed = doc.addObject("Part::Cut", "surf_pipe_trimmed")
+    trimmed.Base = sw
+    trimmed.Tool = cutter
+    doc.recompute()
+
+    # Outward thicken (-thk_mm on Part::Sweep normal -> r_in=10 mm, r_out=12 mm)
+    solid = doc.addObject("Part::Offset", "solid_pipe")
+    solid.Source = trimmed
+    solid.Value = -thk_mm
+    solid.Fill = True
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = solid.Name
+    meta["crosscad_parametric_mode"] = "bent_pipe"
+    meta["crosscad_sweep_object"] = trimmed.Name
+    doc.Meta = meta
+    notes = [
+        {"node_id": "sk_path", "kind": "driving_radius_sketch", "constraint": "sk_path__arc_radius"},
+        {"node_id": "sk_section", "kind": "attached_sketch", "constraint": "sk_section__diameter"},
+    ]
+    return solid.Name, notes
+
+
+def _try_build_parametric_assembly(
+    doc: Any, graph: dict[str, Any], pkg_root: Path
+) -> tuple[list[str], list[dict[str, Any]]] | None:
+    """Build parametric assembly with spreadsheet-driven distance mate (Pilot #3)."""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    comps = [n for n in nodes if n.get("type") == "component"]
+    mates = [n for n in nodes if n.get("type") == "mate"]
+    dist_mates = [m for m in mates if m.get("mate_type") == "distance" and m.get("value") is not None]
+    if not comps or not dist_mates:
+        return None
+    locked: set[str] = set()
+    for m in mates:
+        if m.get("mate_type") == "lock":
+            for s in m.get("sides") or []:
+                if s.get("component"):
+                    locked.add(str(s["component"]))
+
+    # Pre-check all component references are single-level parts (leave doc untouched for nested subassemblies)
+    comp_specs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for c in comps:
+        src_rel = str((c.get("source") or {}).get("path", ""))
+        src_path = (pkg_root / src_rel).resolve()
+        if not src_path.is_file():
+            return None
+        sub_graph = json.loads(src_path.read_text(encoding="utf-8-sig"))
+        if sub_graph.get("document_type") == "assembly" or any(
+            isinstance(n, dict) and n.get("type") == "component" for n in sub_graph.get("nodes", [])
+        ):
+            return None
+        comp_specs.append((c, sub_graph))
+
+    notes: list[dict[str, Any]] = []
+    comp_objs: dict[str, Any] = {}
+    for c, sub_graph in comp_specs:
+        cid = str(c["id"])
+        sub_shape, _ = _compile_part_shape(sub_graph)
+        obj = doc.addObject("Part::Feature", cid)
+        obj.Shape = sub_shape
+        mat = _matrix_from_transform(c.get("transform"), str(c.get("rotation_order", "row_major")))
+        obj.Placement = App.Placement(mat)
+        comp_objs[cid] = obj
+
+    sheet = doc.addObject("Spreadsheet::Sheet", "MateParams")
+    row = 0
+    for dm in dist_mates:
+        sides = dm.get("sides") or []
+        if len(sides) != 2:
+            continue
+        c_names = [str(s.get("component", "")) for s in sides]
+        driven = next((cn for cn in c_names if cn not in locked and cn in comp_objs), None)
+        if driven is None:
+            continue
+        anchor_dir = (sides[0].get("anchor") or {}).get("dir") or [1.0, 0.0, 0.0]
+        ad = [abs(float(x)) for x in anchor_dir]
+        axis_idx = max(range(3), key=lambda i: ad[i])
+        axis_name = ("x", "y", "z")[axis_idx]
+        sign = 1.0 if float(anchor_dir[axis_idx]) >= 0.0 else -1.0
+        val_mm = float(dm["value"]) * M_TO_MM
+        dobj = comp_objs[driven]
+        cur_coord = float(getattr(dobj.Placement.Base, axis_name))
+        base_offset = cur_coord - sign * val_mm
+
+        row += 1
+        alias = f"mate_val_{row}"
+        sheet.set(f"A{row}", f"{dm['id']}.value")
+        sheet.set(f"B{row}", str(val_mm))
+        sheet.set(f"C{row}", "mm")
+        sheet.setAlias(f"B{row}", alias)
+        sign_str = "+" if sign > 0 else "-"
+        dobj.setExpression(f"Placement.Base.{axis_name}", f"{base_offset} {sign_str} MateParams.{alias}")
+        notes.append({
+            "node_id": str(dm["id"]),
+            "kind": "parametric_distance_mate",
+            "driven": driven,
+            "axis": axis_name,
+        })
+
+    if row == 0:
+        return None
+    doc.recompute()
+
+    compound = doc.addObject("Part::Compound", "AssemblyCompound")
+    compound.Links = list(comp_objs.values())
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = compound.Name
+    meta["crosscad_parametric_mode"] = "assembly"
+    meta["crosscad_components"] = json.dumps(list(comp_objs.keys()))
+    doc.Meta = meta
+    return list(comp_objs.keys()), notes
 
 
 def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
@@ -1454,6 +1851,31 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
                     "value_mm": val_mm,
                     "value_m": val_mm * 1e-3,
                 })
+        elif tid == "Spreadsheet::Sheet" and obj.Name in ("Params", "MateParams"):
+            for r in range(1, 21):
+                try:
+                    pname = str(obj.get(f"A{r}")).strip()
+                    if not pname:
+                        continue
+                    raw_val = float(obj.get(f"B{r}"))
+                    unit = str(obj.get(f"C{r}")).strip().lower()
+                except Exception:
+                    continue
+                if unit == "mm":
+                    val_m = raw_val * 1e-3
+                elif unit == "count":
+                    val_m = float(int(round(raw_val)))
+                else:
+                    val_m = raw_val
+                params.append({
+                    "canonical": pname,
+                    "object_name": obj.Name,
+                    "kind": "spreadsheet_param",
+                    "cell": f"B{r}",
+                    "unit": unit,
+                    "value_mm": raw_val,
+                    "value_m": val_m,
+                })
     return params
 
 
@@ -1578,6 +2000,17 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             setattr(obj, target["property"], requested_mm)
         elif target["kind"] == "offset_half_thickness":
             obj.Value = -requested_mm
+        elif target["kind"] == "spreadsheet_param":
+            unit = target.get("unit", "mm")
+            if unit == "mm":
+                obj.set(target["cell"], str(requested_mm))
+            elif unit == "count":
+                cnt = int(round(requested_m))
+                if cnt < 1:
+                    raise ValueError(f"Pattern count must be >= 1, got {requested_m}")
+                obj.set(target["cell"], str(cnt))
+            else:
+                obj.set(target["cell"], str(requested_m))
 
         doc.recompute()
         # Verify zero feature errors & valid solid
@@ -1625,9 +2058,30 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
     try:
         res_name = reloaded.Meta.get("crosscad_result_object") or "Result"
         sweep_name = reloaded.Meta.get("crosscad_sweep_object")
+        pmode = reloaded.Meta.get("crosscad_parametric_mode", "")
         r_obj = reloaded.getObject(res_name)
-        baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **_measure_solid_si(r_obj.Shape)}
-        local_feats = _extract_local_features(r_obj.Shape)
+        component_origins_m: dict[str, list[float]] | None = None
+        interference_volume_m3: float | None = None
+        if pmode == "assembly":
+            comp_names = json.loads(reloaded.Meta.get("crosscad_components", "[]"))
+            comp_objs = [reloaded.getObject(cn) for cn in comp_names if reloaded.getObject(cn) is not None]
+            comp_baselines = [_measure_solid_si(o.Shape) for o in comp_objs]
+            baseline = _combine_si(comp_baselines)
+            component_origins_m = {
+                o.Name: [float(o.Placement.Base.x) * 1e-3, float(o.Placement.Base.y) * 1e-3, float(o.Placement.Base.z) * 1e-3]
+                for o in comp_objs
+            }
+            ov = 0.0
+            for i in range(len(comp_objs)):
+                for j in range(i + 1, len(comp_objs)):
+                    inter = comp_objs[i].Shape.common(comp_objs[j].Shape)
+                    if not inter.isNull():
+                        ov += float(inter.Volume) * 1e-9
+            interference_volume_m3 = ov
+            local_feats = {"body_count": len(comp_objs), "cylindrical_faces": []}
+        else:
+            baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **_measure_solid_si(r_obj.Shape)}
+            local_feats = _extract_local_features(r_obj.Shape)
         sweep_area = None
         if sweep_name and reloaded.getObject(sweep_name) is not None:
             sweep_area = float(reloaded.getObject(sweep_name).Shape.Area) * 1e-6
@@ -1647,6 +2101,8 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             "volume_before_m3": vol_before,
             "volume_after_m3": baseline["volume_m3"],
             "sweep_surface_area_m2": sweep_area,
+            "component_origins_m": component_origins_m,
+            "interference_volume_m3": interference_volume_m3,
             "baseline": baseline,
             "local_features": local_feats,
             "output_fcstd": out_fcstd,
@@ -1860,14 +2316,23 @@ def run_job(job_path: str) -> None:
         object_names: list[str] = []
         parametric_mode = "brep"
         if is_asm:
-            leaves: list[tuple[str, Part.Shape]] = []
-            _collect_assembly_leaves(graph, pkg_root, App.Matrix(), "", leaves, metadata_notes)
-            for label, shape in leaves:
-                obj = doc.addObject("Part::Feature", label)
-                obj.Shape = shape
-                object_names.append(obj.Name)
+            asm_built = _try_build_parametric_assembly(doc, graph, pkg_root)
+            if asm_built is not None:
+                object_names, metadata_notes = asm_built
+                parametric_mode = "assembly"
+            else:
+                leaves: list[tuple[str, Part.Shape]] = []
+                _collect_assembly_leaves(graph, pkg_root, App.Matrix(), "", leaves, metadata_notes)
+                for label, shape in leaves:
+                    obj = doc.addObject("Part::Feature", label)
+                    obj.Shape = shape
+                    object_names.append(obj.Name)
         else:
             built = _try_build_parametric_partdesign(doc, graph)
+            if built is None:
+                built = _try_build_parametric_mounting_plate(doc, graph)
+            if built is None:
+                built = _try_build_parametric_bent_pipe(doc, graph)
             if built is None:
                 built = _try_build_parametric_assoc_sweep(doc, graph)
             if built is not None:

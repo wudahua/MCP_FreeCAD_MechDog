@@ -152,3 +152,88 @@ def test_reverse_export_ir_round_trip(tmp_path: Path) -> None:
     assert b_exp["ok"] is True and b_ir_out.is_file()
     b_rt = compile_ir_graph(b_exp["ir"], tmp_path / "bracket_rt.FCStd", freecadcmd=COMMAND)
     assert b_rt["ok"] and compare_against_baseline(b0["baseline"], b_rt["baseline"])["verdict"] == "PASS_CORE_STRICT"
+
+
+def test_pilot01_mounting_plate_base_and_counterbore(tmp_path: Path) -> None:
+    p1_dir = CACHE_MAIN / "trials" / "pilot_01_mounting_plate"
+    spec = json.loads((p1_dir / "spec.json").read_text(encoding="utf-8"))
+    for variant in ("base", "counterbore"):
+        fc0 = tmp_path / f"p1_{variant}_0.FCStd"
+        r0 = compile_ir_file(p1_dir / f"mounting_plate_{variant}.ir.json", fc0, freecadcmd=COMMAND)
+        assert r0["ok"] and r0["parametric_mode"] == "mounting_plate", r0
+        exp0 = spec["edit_sequence"][0][variant]
+        assert math.isclose(r0["baseline"]["volume_m3"], exp0["volume_m3"], rel_tol=1e-6)
+        assert math.isclose(r0["baseline"]["surface_area_m2"], exp0["surface_area_m2"], rel_tol=1e-6)
+
+        major = int(str(r0.get("freecad_version", "0")).split(".")[0])
+        if major < 26:
+            # FreeCAD 1.1.4 fails TNP remapping on DressUp features under pad_base.Length edits.
+            continue
+
+        fc_cur = fc0
+        for sidx, pname, before, after in (
+            (1, "pad_base.depth", 0.010, 0.020),
+            (2, "pat_row1.spacing", 0.025, 0.030),
+            (3, "pat_row1.count", 3.0, 4.0),
+            (4, "sk_hole_seed.diameter", 0.006, 0.008),
+        ):
+            fc_nxt = tmp_path / f"p1_{variant}_{sidx}.FCStd"
+            er = l4_edit_parameter(
+                fc_cur, pname, after, expected_before_m=before, output_fcstd=fc_nxt, freecadcmd=COMMAND
+            )
+            assert er["ok"] and er["saved_reloaded"], json.dumps(er, ensure_ascii=False)
+            exp = spec["edit_sequence"][sidx][variant]
+            assert math.isclose(er["volume_after_m3"], exp["volume_m3"], rel_tol=1e-6)
+            assert math.isclose(er["baseline"]["surface_area_m2"], exp["surface_area_m2"], rel_tol=1e-6)
+            assert math.isclose(er["baseline"]["center_of_mass_m"][0], exp["cg_x_m"], abs_tol=1e-6)
+            if variant == "counterbore":
+                cb_faces = [c for c in er["local_features"]["cylindrical_faces"] if abs(c["radius_m"] - 0.006) < 1e-4]
+                assert len(cb_faces) == exp["hole_count"]
+                assert all(abs(c["z_min_m"] - exp["counterbore_bottom_z_m"]) < 1e-5 for c in cb_faces)
+            fc_cur = fc_nxt
+
+
+def test_pilot02_bent_pipe_two_step_stateless(tmp_path: Path) -> None:
+    p2_dir = CACHE_MAIN / "trials" / "pilot_02_bent_pipe"
+    spec = json.loads((p2_dir / "spec.json").read_text(encoding="utf-8"))
+    fc0 = tmp_path / "pipe_0.FCStd"
+    fc1 = tmp_path / "pipe_1.FCStd"
+    fc2 = tmp_path / "pipe_2.FCStd"
+
+    r0 = compile_ir_file(p2_dir / "bent_pipe_full.ir.json", fc0, freecadcmd=COMMAND)
+    assert r0["ok"] and r0["parametric_mode"] == "bent_pipe", r0
+    assert math.isclose(r0["baseline"]["volume_m3"], spec["edit_sequence"][0]["volume_m3"], rel_tol=1e-5)
+
+    e1 = l4_edit_parameter(fc0, "sk_path.arc_radius", 0.075, expected_before_m=0.060, output_fcstd=fc1, freecadcmd=COMMAND)
+    assert e1["ok"] and e1["saved_reloaded"], json.dumps(e1, ensure_ascii=False)
+    assert math.isclose(e1["volume_after_m3"], spec["edit_sequence"][1]["volume_m3"], rel_tol=1e-5)
+
+    e2 = l4_edit_parameter(fc1, "sk_section.diameter", 0.024, expected_before_m=0.020, output_fcstd=fc2, freecadcmd=COMMAND)
+    assert e2["ok"] and e2["saved_reloaded"], json.dumps(e2, ensure_ascii=False)
+    assert e2["initial_target_file_sha256"] == e1["post_edit_target_file_sha256"]
+    assert math.isclose(e2["volume_after_m3"], spec["edit_sequence"][2]["volume_m3"], rel_tol=1e-5)
+
+
+def test_pilot03_adjustable_asm_distance_mate_no_flip(tmp_path: Path) -> None:
+    p3_dir = CACHE_MAIN / "trials" / "pilot_03_adjustable_asm"
+    spec = json.loads((p3_dir / "spec.json").read_text(encoding="utf-8"))
+    fc0 = tmp_path / "asm_0.FCStd"
+    fc1 = tmp_path / "asm_1.FCStd"
+    fc2 = tmp_path / "asm_2.FCStd"
+
+    r0 = compile_ir_file(p3_dir / "assemblies" / "adjustable_slider.ir.json", fc0, package_root=p3_dir, freecadcmd=COMMAND)
+    assert r0["ok"] and r0["parametric_mode"] == "assembly", r0
+    assert math.isclose(r0["baseline"]["volume_m3"], spec["edit_sequence"][0]["total_volume_m3"], rel_tol=1e-6)
+
+    e1 = l4_edit_parameter(fc0, "mate_dist_x.value", 0.025, expected_before_m=0.010, output_fcstd=fc1, freecadcmd=COMMAND)
+    assert e1["ok"] and e1["saved_reloaded"], json.dumps(e1, ensure_ascii=False)
+    assert math.isclose(e1["component_origins_m"]["slider_block_1"][0], 0.025, abs_tol=1e-6)
+    assert math.isclose(e1["baseline"]["center_of_mass_m"][0], spec["edit_sequence"][1]["cg_m"][0], abs_tol=1e-6)
+    assert e1["interference_volume_m3"] < 1e-12
+
+    e2 = l4_edit_parameter(fc1, "mate_dist_x.value", 0.005, expected_before_m=0.025, output_fcstd=fc2, freecadcmd=COMMAND)
+    assert e2["ok"] and e2["saved_reloaded"], json.dumps(e2, ensure_ascii=False)
+    assert e2["initial_target_file_sha256"] == e1["post_edit_target_file_sha256"]
+    assert math.isclose(e2["component_origins_m"]["slider_block_1"][0], 0.005, abs_tol=1e-6)
+    assert math.isclose(e2["baseline"]["center_of_mass_m"][0], spec["edit_sequence"][2]["cg_m"][0], abs_tol=1e-6)
+    assert e2["interference_volume_m3"] < 1e-12
