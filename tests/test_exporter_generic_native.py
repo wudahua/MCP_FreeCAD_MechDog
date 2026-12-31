@@ -720,3 +720,258 @@ target_obj = fp
     assert fp_res["code"] == "GAP_BREP_ONLY_NO_FEATURE_TREE", fp_res
     assert fp_res["parametric_mode"] == "brep_only"
     assert fp_res["shape_summary"]["solid_count"] == 1
+
+
+def test_generic_export_legacy_extrusion_dir_length_and_placement_roundtrip(tmp_path: Path) -> None:
+    """0.16 Part::Extrusion with LengthFwd/LengthRev=0 falls back to Dir.Length and keeps Placement."""
+    # Sub-case A: Positive Dir=(0, 0, 50) square bar (EN/DIN 0.16 profile pattern)
+    fc_pos = tmp_path / "ext_dir_pos.FCStd"
+    meta_pos = _build_native_fcstd(
+        fc_pos,
+        """
+sk = doc.addObject("Sketcher::SketchObject", "BarSketch")
+pts = [App.Vector(-20, -20, 0), App.Vector(20, -20, 0), App.Vector(20, 20, 0), App.Vector(-20, 20, 0)]
+for i in range(4):
+    sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+ext = doc.addObject("Part::Extrusion", "SquareBar")
+ext.Base = sk
+ext.DirMode = "Custom"
+ext.Dir = App.Vector(0, 0, 50)
+ext.LengthFwd = 0.0
+ext.LengthRev = 0.0
+ext.Solid = True
+doc.recompute()
+target_obj = ext
+""",
+    )
+    exp_pos = export_fcstd_to_ir(fc_pos, freecadcmd=COMMAND)
+    assert exp_pos["ok"], exp_pos
+    rt_pos = compile_ir_graph(exp_pos["ir"], tmp_path / "ext_dir_pos_rt.FCStd", freecadcmd=COMMAND)
+    assert rt_pos["ok"], rt_pos
+    assert compare_against_baseline(meta_pos, rt_pos["baseline"])["verdict"] == "PASS_CORE_STRICT"
+
+    # Sub-case B: Negative Dir + Symmetric=True + non-identity Placement on Extrusion
+    fc_neg = tmp_path / "ext_dir_neg_sym_placed.FCStd"
+    meta_neg = _build_native_fcstd(
+        fc_neg,
+        """
+sk1 = doc.addObject("Sketcher::SketchObject", "NegSk")
+pts1 = [App.Vector(0, 0, 0), App.Vector(20, 0, 0), App.Vector(20, 10, 0), App.Vector(0, 10, 0)]
+for i in range(4):
+    sk1.addGeometry(Part.LineSegment(pts1[i], pts1[(i + 1) % 4]), False)
+ext1 = doc.addObject("Part::Extrusion", "NegExt")
+ext1.Base = sk1
+ext1.DirMode = "Custom"
+ext1.Dir = App.Vector(0, 0, -30)
+ext1.LengthFwd = 0.0
+ext1.LengthRev = 0.0
+ext1.Solid = True
+
+sk2 = doc.addObject("Sketcher::SketchObject", "SymSk")
+pts2 = [App.Vector(0, 0, 0), App.Vector(20, 0, 0), App.Vector(20, 10, 0), App.Vector(0, 10, 0)]
+for i in range(4):
+    sk2.addGeometry(Part.LineSegment(pts2[i], pts2[(i + 1) % 4]), False)
+ext2 = doc.addObject("Part::Extrusion", "SymPlacedExt")
+ext2.Base = sk2
+ext2.DirMode = "Custom"
+ext2.Dir = App.Vector(0, 0, 40)
+ext2.LengthFwd = 0.0
+ext2.LengthRev = 0.0
+ext2.Symmetric = True
+ext2.Solid = True
+ext2.Placement = App.Placement(App.Vector(100, 0, 0), App.Rotation(App.Vector(1, 0, 0), 90))
+
+fused = doc.addObject("Part::Fuse", "TwoBars")
+fused.Base = ext1
+fused.Tool = ext2
+doc.recompute()
+target_obj = fused
+""",
+    )
+    exp_neg = export_fcstd_to_ir(fc_neg, freecadcmd=COMMAND)
+    assert exp_neg["ok"], exp_neg
+    rt_neg = compile_ir_graph(exp_neg["ir"], tmp_path / "ext_dir_neg_sym_placed_rt.FCStd", freecadcmd=COMMAND)
+    assert rt_neg["ok"], rt_neg
+    # Disjoint fused compound: compute exact weighted COM of ext1 (vol=6000, c=(10,5,-15)) and ext2 (vol=8000, c=(110,0,5))
+    expected_neg = dict(meta_neg)
+    expected_neg["center_of_mass_m"] = [
+        (6000.0 * 10.0 + 8000.0 * 110.0) / 14000.0 * 1e-3,
+        (6000.0 * 5.0 + 8000.0 * 0.0) / 14000.0 * 1e-3,
+        (6000.0 * -15.0 + 8000.0 * 5.0) / 14000.0 * 1e-3,
+    ]
+    assert compare_against_baseline(expected_neg, rt_neg["baseline"])["verdict"] == "PASS_CORE_STRICT"
+
+
+def test_generic_export_legacy_part_revolution_to_pocket_chamfer_roundtrip(tmp_path: Path) -> None:
+    """ISO 4762 pattern: Part::Revolution -> Sketch(AttachmentSupport=rev) -> Pocket -> Chamfer."""
+    fc_path = tmp_path / "iso4762_pattern.FCStd"
+    expected = _build_native_fcstd(
+        fc_path,
+        """
+sk = doc.addObject("Sketcher::SketchObject", "HeadSk")
+sk.Placement = App.Placement(App.Vector(0, 0, 0), App.Rotation(App.Vector(1, 0, 0), 90))
+pts = [
+    App.Vector(0, 0, 0), App.Vector(3, 0, 0), App.Vector(3, 20, 0),
+    App.Vector(5, 20, 0), App.Vector(5, 26, 0), App.Vector(0, 26, 0),
+]
+for i in range(len(pts)):
+    sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % len(pts)]), False)
+rev = doc.addObject("Part::Revolution", "Revolve")
+rev.Source = sk
+rev.Axis = App.Vector(0, 0, 1)
+rev.Base = App.Vector(0, 0, 0)
+rev.Angle = 360.0
+rev.Solid = True
+doc.recompute()
+
+top_idx = max(range(1, len(rev.Shape.Faces) + 1), key=lambda i: rev.Shape.Faces[i - 1].CenterOfMass.z)
+sk_hex = doc.addObject("Sketcher::SketchObject", "SocketSk")
+sk_hex.AttachmentSupport = [(rev, f"Face{top_idx}")]
+sk_hex.MapMode = "FlatFace"
+sk_hex.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 2.0), False)
+pkt = doc.addObject("PartDesign::Pocket", "Pocket")
+pkt.Profile = sk_hex
+pkt.Type = "Length"
+pkt.Length = 3.5
+doc.recompute()
+
+# Pick outer top circular edge at radius 5, z=26 for Chamfer (BaseFeature set for FreeCAD 1.1.4)
+e_chm = max(
+    range(1, len(pkt.Shape.Edges) + 1),
+    key=lambda i: (pkt.Shape.Edges[i - 1].CenterOfMass.z, pkt.Shape.Edges[i - 1].Length),
+)
+chm = doc.addObject("PartDesign::Chamfer", "Chamfer")
+chm.BaseFeature = pkt
+chm.Base = (pkt, [f"Edge{e_chm}"])
+chm.Size = 0.5
+doc.recompute()
+target_obj = chm
+""",
+    )
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=COMMAND)
+    assert exp["ok"], exp
+    assert exp["parametric_mode"] == "generic_native"
+    rt = compile_ir_graph(exp["ir"], tmp_path / "iso4762_pattern_rt.FCStd", freecadcmd=COMMAND)
+    assert rt["ok"], rt
+    cmp_res = compare_against_baseline(expected, rt["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res
+
+
+def test_generic_export_multifuse_with_nested_legacy_partdesign_roundtrip(tmp_path: Path) -> None:
+    """MultiFuse combining Part::Box + (Part::Revolution -> Pocket) followed by Pocket + LinearPattern."""
+    fc_path = tmp_path / "led_holder_pattern.FCStd"
+    expected = _build_native_fcstd(
+        fc_path,
+        """
+base_box = doc.addObject("Part::Box", "BaseBox")
+base_box.Length = 40.0
+base_box.Width = 16.0
+base_box.Height = 10.0
+
+sk_r = doc.addObject("Sketcher::SketchObject", "BossSk")
+sk_r.Placement = App.Placement(App.Vector(8, 8, 10), App.Rotation(App.Vector(1, 0, 0), 90))
+pts = [App.Vector(0, 0, 0), App.Vector(5, 0, 0), App.Vector(5, 8, 0), App.Vector(0, 8, 0)]
+for i in range(4):
+    sk_r.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+rev = doc.addObject("Part::Revolution", "BossRev")
+rev.Source = sk_r
+rev.Axis = App.Vector(0, 0, 1)
+rev.Base = App.Vector(8, 8, 10)
+rev.Angle = 360.0
+rev.Solid = True
+doc.recompute()
+
+top_r = max(range(1, len(rev.Shape.Faces) + 1), key=lambda i: rev.Shape.Faces[i - 1].CenterOfMass.z)
+sk_rp = doc.addObject("Sketcher::SketchObject", "BossPocketSk")
+sk_rp.AttachmentSupport = [(rev, f"Face{top_r}")]
+sk_rp.MapMode = "FlatFace"
+sk_rp.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 2.0), False)
+pkt_boss = doc.addObject("PartDesign::Pocket", "BossPocket")
+pkt_boss.BaseFeature = rev
+pkt_boss.Profile = sk_rp
+pkt_boss.Type = "Length"
+pkt_boss.Length = 5.0
+doc.recompute()
+
+mf = doc.addObject("Part::MultiFuse", "Fusion002")
+mf.Shapes = [base_box, pkt_boss]
+doc.recompute()
+
+top_mf = max(
+    [i for i in range(1, len(mf.Shape.Faces) + 1) if abs(mf.Shape.Faces[i - 1].CenterOfMass.z - 10.0) < 0.1],
+    key=lambda i: mf.Shape.Faces[i - 1].Area,
+)
+sk_p = doc.addObject("Sketcher::SketchObject", "RowPocketSk")
+sk_p.AttachmentSupport = [(mf, f"Face{top_mf}")]
+sk_p.MapMode = "FlatFace"
+sk_p.addGeometry(Part.Circle(App.Vector(18, 8, 0), App.Vector(0, 0, 1), 2.0), False)
+pkt_row = doc.addObject("PartDesign::Pocket", "RowPocket")
+pkt_row.BaseFeature = mf
+pkt_row.Profile = sk_p
+pkt_row.Type = "Length"
+pkt_row.Length = 6.0
+doc.recompute()
+
+lp = doc.addObject("PartDesign::LinearPattern", "LinearPattern001")
+lp.BaseFeature = pkt_row
+lp.Originals = [pkt_row]
+lp.Direction = (sk_p, ["H_Axis"])
+lp.Length = 14.0
+lp.Occurrences = 3
+doc.recompute()
+target_obj = lp
+""",
+    )
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=COMMAND)
+    assert exp["ok"], exp
+    assert exp["parametric_mode"] == "generic_native"
+    rt = compile_ir_graph(exp["ir"], tmp_path / "led_holder_pattern_rt.FCStd", freecadcmd=COMMAND)
+    assert rt["ok"], rt
+    cmp_res = compare_against_baseline(expected, rt["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res
+
+
+def test_generic_export_legacy_partdesign_unsupported_base_fails_closed(tmp_path: Path) -> None:
+    """Legacy PartDesign modifier referencing unsupported base or orphan fails closed with GAP."""
+    fc_path = tmp_path / "unsupported_base_pd.FCStd"
+    snippet = f"""
+import FreeCAD as App
+doc = App.newDocument("UnsupportedBase")
+el = doc.addObject("Part::Ellipsoid", "MyEllipsoid")
+el.Radius1 = 5.0
+el.Radius2 = 8.0
+el.Radius3 = 10.0
+fil = doc.addObject("PartDesign::Fillet", "OrphanFillet")
+fil.BaseFeature = el
+fil.Base = (el, ["Edge1"])
+fil.Radius = 1.0
+doc.saveAs({str(fc_path)!r})
+App.closeDocument(doc.Name)
+"""
+    run = run_headless(snippet, 60.0, COMMAND)
+    assert run.get("success") and fc_path.is_file(), run
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=COMMAND)
+    assert exp["ok"] is False
+    assert exp["code"] == "GAP_UNSUPPORTED_FEATURE_TREE", exp
+    assert "Part::Ellipsoid" in exp["unsupported_types"], exp
+
+    # Orphan modifier with no base solid at all -> GAP_UNSUPPORTED_FEATURE_TREE (never orphan cut IR)
+    fc_orphan = tmp_path / "orphan_pocket.FCStd"
+    snippet_o = f"""
+import FreeCAD as App, Part
+doc = App.newDocument("OrphanMod")
+sk = doc.addObject("Sketcher::SketchObject", "OrphanSk")
+sk.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 3.0), False)
+pkt = doc.addObject("PartDesign::Pocket", "OrphanPocket")
+pkt.Profile = sk
+pkt.Type = "Length"
+pkt.Length = 4.0
+doc.saveAs({str(fc_orphan)!r})
+App.closeDocument(doc.Name)
+"""
+    run_o = run_headless(snippet_o, 60.0, COMMAND)
+    assert run_o.get("success") and fc_orphan.is_file(), run_o
+    exp_o = export_fcstd_to_ir(fc_orphan, freecadcmd=COMMAND)
+    assert exp_o["ok"] is False
+    assert exp_o["code"] == "GAP_UNSUPPORTED_FEATURE_TREE", exp_o
+    assert "PartDesign::Pocket:no_base_solid" in exp_o["unsupported_types"], exp_o

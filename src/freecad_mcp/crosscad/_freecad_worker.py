@@ -662,8 +662,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
                 bodies[nid] = tool
                 feature_tools[nid] = ("boss", [tool])
                 if active_solid is None or not merge:
-                    if active_solid is None:
-                        active_solid = tool
+                    active_solid = tool
                 else:
                     active_solid = _solid_clean(active_solid.fuse(tool))
             else:
@@ -695,8 +694,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             if op == "boss":
                 bodies[nid] = tool
                 if active_solid is None or bool(node.get("merge_result", True)) is False:
-                    if active_solid is None:
-                        active_solid = tool
+                    active_solid = tool
                 else:
                     active_solid = _solid_clean(active_solid.fuse(tool))
             else:
@@ -986,8 +984,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             if op == "boss":
                 bodies[nid] = tool
                 if active_solid is None or bool(node.get("merge_result", True)) is False:
-                    if active_solid is None:
-                        active_solid = tool
+                    active_solid = tool
                 else:
                     active_solid = _solid_clean(active_solid.fuse(tool))
             else:
@@ -1130,8 +1127,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             bodies[nid] = tool
             feature_tools[nid] = ("boss", [tool])
             if active_solid is None or bool(node.get("merge_result", True)) is False:
-                if active_solid is None:
-                    active_solid = tool
+                active_solid = tool
             else:
                 active_solid = _solid_clean(active_solid.fuse(tool))
 
@@ -3628,6 +3624,22 @@ def _obj_global_placement(obj: Any) -> App.Placement:
     return getattr(obj, "Placement", App.Placement())
 
 
+def _apply_placement_to_frame(frame: dict[str, Any], pl: App.Placement) -> dict[str, Any]:
+    orig = frame["origin"]
+    o_mm = pl.multVec(App.Vector(orig[0] * M_TO_MM, orig[1] * M_TO_MM, orig[2] * M_TO_MM))
+    xd = pl.Rotation.multVec(App.Vector(*frame["xdir"]))
+    yd = pl.Rotation.multVec(App.Vector(*frame["ydir"]))
+    return {
+        "origin": [
+            _clean_zero(float(o_mm.x) * 1e-3),
+            _clean_zero(float(o_mm.y) * 1e-3),
+            _clean_zero(float(o_mm.z) * 1e-3),
+        ],
+        "xdir": [_clean_zero(float(xd.x)), _clean_zero(float(xd.y)), _clean_zero(float(xd.z))],
+        "ydir": [_clean_zero(float(yd.x)), _clean_zero(float(yd.y)), _clean_zero(float(yd.z))],
+    }
+
+
 def _frame_from_placement(pl: App.Placement) -> dict[str, Any]:
     xdir = pl.Rotation.multVec(App.Vector(1.0, 0.0, 0.0))
     ydir = pl.Rotation.multVec(App.Vector(0.0, 1.0, 0.0))
@@ -4402,12 +4414,18 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     exported_objects: list[str] = []
     warnings: list[str] = []
 
-    def _emit_sketch_and_feature(src_sk: Any, feat_builder: Any) -> str | None:
+    def _emit_sketch_and_feature(
+        src_sk: Any,
+        feat_builder: Any,
+        extra_pl: App.Placement | None = None,
+    ) -> str | None:
         """Atomically append [sketch_node, feature_node] so SKETCH_NOT_PRECEDING can never occur."""
         sk_node, sid = _build_profile_sketch_node(src_sk, used_ids)
         if sk_node is None or sid is None:
             unsupported.add(f"empty_sketch:{getattr(src_sk, 'Name', 'unknown')}")
             return None
+        if extra_pl is not None and (extra_pl.Base.Length > 1e-6 or abs(extra_pl.Rotation.Angle) > 1e-6):
+            sk_node["frame"] = _apply_placement_to_frame(sk_node["frame"], extra_pl)
         fnode = feat_builder(sid)
         if fnode is None:
             return None
@@ -4485,11 +4503,25 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         unsupported.add(ttid)
         return None
 
+    _MODIFIER_PD_TYPES = frozenset({
+        "PartDesign::Pocket",
+        "PartDesign::Groove",
+        "PartDesign::Fillet",
+        "PartDesign::Chamfer",
+        "PartDesign::Hole",
+        "PartDesign::Thickness",
+        "PartDesign::PolarPattern",
+        "PartDesign::LinearPattern",
+        "PartDesign::Mirrored",
+        "PartDesign::MultiTransform",
+    })
+
     def _export_partdesign_chain(
         feats: list[Any],
         *,
         body_pl: App.Placement | None = None,
         merge_first_boss: bool = True,
+        initial_has_boss: bool = False,
     ) -> str | None:
         mt_child_names: set[str] = {
             tr.Name
@@ -4499,7 +4531,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if tr is not None and hasattr(tr, "Name")
         }
         last_fid: str | None = None
-        emitted_any_boss = False
+        emitted_any_boss = initial_has_boss
         for feat in feats:
             if feat.Name in id_map or feat.Name in mt_child_names:
                 if feat.Name in id_map:
@@ -4510,6 +4542,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 continue
             if ftid not in _SUPPORTED_PARTDESIGN_TYPES:
                 unsupported.add(ftid)
+                continue
+            if ftid in _MODIFIER_PD_TYPES and not emitted_any_boss:
+                unsupported.add(f"{ftid}:no_base_solid")
                 continue
             if ftid in ("PartDesign::Pad", "PartDesign::Pocket"):
                 prof_ref = getattr(feat, "Profile", None)
@@ -4866,6 +4901,19 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         if body.Name in id_map:
             return id_map[body.Name]
         body_pl = _obj_global_placement(body)
+        bf = getattr(body, "BaseFeature", None)
+        has_base = False
+        base_id: str | None = None
+        if bf is not None:
+            bftid = getattr(bf, "TypeId", "")
+            if bftid in _SUPPORTED_PART_TYPES or bftid == "PartDesign::Body":
+                base_id = _export_part_obj(bf, is_root=merge_first_boss)
+                if base_id is None:
+                    return None
+                has_base = True
+            else:
+                unsupported.add(f"PartDesign::Body.BaseFeature({bftid})")
+                return None
         group = list(getattr(body, "Group", []) or [])
         tip = getattr(body, "Tip", None)
         feats: list[Any] = []
@@ -4873,22 +4921,31 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             mtid = getattr(m, "TypeId", "")
             if _is_ignored_type(mtid) or mtid == "Sketcher::SketchObject":
                 continue
+            if bf is not None and m.Name == bf.Name:
+                continue
             feats.append(m)
             if tip is not None and m.Name == tip.Name:
                 break
         if not feats:
-            bf = getattr(body, "BaseFeature", None)
-            if bf is not None:
-                unsupported.add(f"PartDesign::Body.BaseFeature({getattr(bf, 'TypeId', '')})")
+            if has_base and base_id is not None:
+                id_map[body.Name] = base_id
+                return base_id
             return None
-        last_fid = _export_partdesign_chain(feats, body_pl=body_pl, merge_first_boss=merge_first_boss)
+        last_fid = _export_partdesign_chain(
+            feats,
+            body_pl=body_pl,
+            merge_first_boss=merge_first_boss,
+            initial_has_boss=has_base,
+        )
         if last_fid is not None:
             id_map[body.Name] = last_fid
         return last_fid
 
-    def _trace_legacy_partdesign_chain(root_feat: Any) -> list[Any]:
-        """DFS topological post-order over pre-0.17 top-level PartDesign::* dependencies."""
+    def _trace_legacy_partdesign_chain(root_feat: Any) -> tuple[list[Any], list[Any]]:
+        """DFS topological post-order over pre-0.17 top-level PartDesign::* and base solid deps."""
         ordered: list[Any] = []
+        base_deps: list[Any] = []
+        base_seen: set[str] = set()
         visited: set[str] = set()
 
         def _visit(obj: Any) -> None:
@@ -4916,13 +4973,26 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         if hasattr(item, "Name"):
                             deps.append(item)
             for dep in deps:
+                if dep is None or dep.Name == obj.Name:
+                    continue
                 dtid = getattr(dep, "TypeId", "")
-                if dtid in _SUPPORTED_PARTDESIGN_TYPES and dtid != "Sketcher::SketchObject":
+                if _is_ignored_type(dtid) or dtid in _PROFILE_2D_TYPES:
+                    continue
+                if dtid in _SUPPORTED_PARTDESIGN_TYPES:
                     _visit(dep)
+                elif dtid == "PartDesign::Body" or dtid in _SUPPORTED_PART_TYPES:
+                    if dep.Name not in base_seen:
+                        base_seen.add(dep.Name)
+                        base_deps.append(dep)
+                else:
+                    if _is_dead_brep_obj(dep):
+                        unsupported.add(f"dead_brep:{dtid}")
+                    else:
+                        unsupported.add(dtid)
             ordered.append(obj)
 
         _visit(root_feat)
-        return ordered
+        return base_deps, ordered
 
     def _export_part_obj(obj: Any, *, is_root: bool) -> str | None:
         if obj.Name in id_map:
@@ -4931,8 +5001,21 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         if tid == "PartDesign::Body":
             return _export_partdesign_body(obj, merge_first_boss=is_root)
         if tid in _SUPPORTED_PARTDESIGN_TYPES and tid != "Sketcher::SketchObject":
-            chain = _trace_legacy_partdesign_chain(obj)
-            return _export_partdesign_chain(chain, body_pl=None, merge_first_boss=is_root)
+            base_deps, chain = _trace_legacy_partdesign_chain(obj)
+            if unsupported:
+                return None
+            has_base_solid = False
+            for bdep in base_deps:
+                bid = _export_part_obj(bdep, is_root=(is_root and len(base_deps) == 1))
+                if bid is None:
+                    return None
+                has_base_solid = True
+            return _export_partdesign_chain(
+                chain,
+                body_pl=None,
+                merge_first_boss=is_root,
+                initial_has_boss=has_base_solid,
+            )
         if tid in _PROFILE_2D_TYPES:
             sk_n, sid = _build_profile_sketch_node(obj, used_ids)
             if sk_n is None or sid is None:
@@ -5089,6 +5172,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if dir_mode == "Custom":
                 dv = getattr(obj, "Dir", App.Vector(0, 0, 1))
                 if dv.Length > 1e-9:
+                    if len_fwd <= 1e-9 and len_rev <= 1e-9:
+                        len_fwd = float(dv.Length)
                     dv_n = App.Vector(dv.x, dv.y, dv.z)
                     dv_n.normalize()
                     fx, fy = frame["xdir"], frame["ydir"]
@@ -5099,6 +5184,11 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         return None
                     if dot_v < 0.0:
                         rev_flag = not rev_flag
+            ext_local_pl = getattr(obj, "Placement", App.Placement())
+            extra_pl: App.Placement | None = None
+            if ext_local_pl.Base.Length > 1e-6 or abs(ext_local_pl.Rotation.Angle) > 1e-6:
+                parent_pl = pl.multiply(ext_local_pl.inverse())
+                extra_pl = pl.multiply(parent_pl.inverse())
             solid_flag = bool(getattr(obj, "Solid", False))
             # Handle symmetric / single-sided / asymmetric two-length extrusions
             if is_sym and len_fwd > 1e-9:
@@ -5116,7 +5206,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         "end": "mid_plane", "depth": _clean_zero(len_fwd * 1e-3),
                         "reversed": rev_flag,
                     }
-                eid = _emit_sketch_and_feature(base, _mk_s)
+                eid = _emit_sketch_and_feature(base, _mk_s, extra_pl=extra_pl)
                 if not eid:
                     return None
                 id_map[obj.Name] = eid
@@ -5137,7 +5227,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         "end": "mid_plane", "depth": _clean_zero((len_fwd + len_rev) * 1e-3),
                         "reversed": rev_flag,
                     }
-                eid = _emit_sketch_and_feature(base, _mk_m)
+                eid = _emit_sketch_and_feature(base, _mk_m, extra_pl=extra_pl)
                 if not eid:
                     return None
                 id_map[obj.Name] = eid
@@ -5157,7 +5247,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                             "depth": _clean_zero(_dm), "reversed": _rv,
                             "merge_result": False,
                         }
-                    ep = _emit_sketch_and_feature(base, _mk_a)
+                    ep = _emit_sketch_and_feature(base, _mk_a, extra_pl=extra_pl)
                     if ep:
                         eids.append(ep)
                 if len(eids) != 2:
@@ -5187,7 +5277,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     "end": "blind", "depth": _clean_zero(eff_len * 1e-3),
                     "reversed": eff_rev,
                 }
-            eid = _emit_sketch_and_feature(base, _mk_single)
+            eid = _emit_sketch_and_feature(base, _mk_single, extra_pl=extra_pl)
             if not eid:
                 return None
             id_map[obj.Name] = eid
