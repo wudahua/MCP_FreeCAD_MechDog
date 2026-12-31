@@ -237,3 +237,55 @@ def test_pilot03_adjustable_asm_distance_mate_no_flip(tmp_path: Path) -> None:
     assert math.isclose(e2["component_origins_m"]["slider_block_1"][0], 0.005, abs_tol=1e-6)
     assert math.isclose(e2["baseline"]["center_of_mass_m"][0], spec["edit_sequence"][2]["cg_m"][0], abs_tol=1e-6)
     assert e2["interference_volume_m3"] < 1e-12
+
+
+def test_mvp10_parametric_l4_suite(tmp_path: Path) -> None:
+    """Exercise all 9 non-GAP MVP-10 tasks end-to-end (compile -> L4 step1 -> stateless step2)."""
+    reg_path = CACHE_MAIN / "trials" / "mvp_10_tasks" / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    param_map = {
+        "mvp_01_flanged_shaft": ("n3.distance", "n4.radius"),
+        "mvp_02_bolt_circle_flange": ("pad_1.depth", "cpat_3.count"),
+        "mvp_03_creo_hole_plate": ("n2.depth", "n4.radius"),
+        "mvp_04_shelled_rib_bracket": ("shell_2.thickness", "rib_3.thickness"),
+        "mvp_05_diag_rib_bracket": ("rib_diag.thickness", "pad_l.depth"),
+        "mvp_06_drafted_housing": ("draft_1.angle", "shell_1.thickness"),
+        "mvp_07_slotted_mount": ("pad_base.depth", "sk_slot.width"),
+        "mvp_09_surface_offset_assoc": ("sf_off.distance", "sk_sf.width"),
+        "mvp_10_sw_multi_mate_asm": ("mate_distance_3.value", "mate_distance_3.value"),
+    }
+    for task in reg["tasks"]:
+        tid = task["task_id"]
+        if tid == "mvp_08_sheet_metal_flange":
+            continue
+        p1_key, p2_key = param_map[tid]
+        fx_path = CACHE_MAIN / task["fixture"]
+        pkg_root = fx_path.parents[1] if tid == "mvp_10_sw_multi_mate_asm" else None
+        fc0 = tmp_path / f"{tid}_0.FCStd"
+        fc1 = tmp_path / f"{tid}_1.FCStd"
+        fc2 = tmp_path / f"{tid}_2.FCStd"
+
+        r0 = compile_ir_file(fx_path, fc0, package_root=pkg_root, freecadcmd=COMMAND)
+        assert r0["ok"], f"{tid} compile failed: {r0}"
+        major = int(str(r0.get("freecad_version", "0")).split(".")[0])
+        if tid == "mvp_03_creo_hole_plate" and major < 26:
+            # FreeCAD 1.1.4 DressUp TNP bug throws Invalid edge link when pad depth changes under fillet
+            continue
+
+        s1, s2 = task["steps"]
+        e1 = l4_edit_parameter(fc0, p1_key, s1["requested_value"], expected_before_m=s1["expected_before"], output_fcstd=fc1, freecadcmd=COMMAND)
+        assert e1["ok"] and e1["saved_reloaded"], f"{tid} s1 failed: {e1}"
+        e2 = l4_edit_parameter(fc1, p2_key, s2["requested_value"], expected_before_m=s2["expected_before"], output_fcstd=fc2, freecadcmd=COMMAND)
+        assert e2["ok"] and e2["saved_reloaded"], f"{tid} s2 failed: {e2}"
+        assert e2["initial_target_file_sha256"] == e1["post_edit_target_file_sha256"]
+
+        for label, res, exp in (("s1", e1, s1["expected_metrics"]), ("s2", e2, s2["expected_metrics"])):
+            if "volume_m3" in exp:
+                assert math.isclose(res["baseline"]["volume_m3"], exp["volume_m3"], rel_tol=1e-5), f"{tid} {label} vol: {res['baseline']['volume_m3']} vs {exp['volume_m3']}"
+            if "offset_surface_area_m2" in exp:
+                assert res["baseline"].get("open_sheet") is True
+                assert math.isclose(res["baseline"]["surface_area_m2"], exp["offset_surface_area_m2"], rel_tol=1e-5), f"{tid} {label} area"
+                assert math.isclose(res["baseline"]["tight_bbox_m"]["min"][2], exp["offset_z_m"], abs_tol=1e-6), f"{tid} {label} z"
+            if "spacer_origin_z_m" in exp:
+                assert math.isclose(res["component_origins_m"]["spacer_1"][2], exp["spacer_origin_z_m"], abs_tol=1e-6), f"{tid} {label} spacer z"
+                assert res["interference_volume_m3"] < 1e-12

@@ -1485,7 +1485,21 @@ def _try_build_parametric_assembly(
         driven = next((cn for cn in c_names if cn not in locked and cn in comp_objs), None)
         if driven is None:
             continue
-        anchor_dir = (sides[0].get("anchor") or {}).get("dir") or [1.0, 0.0, 0.0]
+        # Determine axis & sign from explicit anchor dir or nearest planar face normal on first component
+        anchor0 = sides[0].get("anchor") or {}
+        anchor_dir = anchor0.get("dir")
+        if anchor_dir is None and anchor0.get("near") is not None:
+            near_pt = App.Vector(*(float(x) * M_TO_MM for x in anchor0["near"]))
+            ref_obj = comp_objs[c_names[0]]
+            vtx = Part.Vertex(near_pt)
+            planar = [f for f in ref_obj.Shape.Faces if "plane" in type(f.Surface).__name__.lower()]
+            if planar:
+                best_f = min(planar, key=lambda f: vtx.distToShape(f)[0])
+                u0, u1, v0, v1 = best_f.ParameterRange
+                nvec = best_f.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                anchor_dir = [float(nvec.x), float(nvec.y), float(nvec.z)]
+        if anchor_dir is None:
+            anchor_dir = [1.0, 0.0, 0.0]
         ad = [abs(float(x)) for x in anchor_dir]
         axis_idx = max(range(3), key=lambda i: ad[i])
         axis_name = ("x", "y", "z")[axis_idx]
@@ -1805,6 +1819,608 @@ def _try_build_parametric_assoc_sweep(doc: Any, graph: dict[str, Any]) -> tuple[
     return cut_obj.Name, notes
 
 
+def _try_build_parametric_revolved_shaft(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build revolved flanged shaft + chamfer + fillet (MVP-01) as native PartDesign."""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "revolve", "chamfer", "fillet"]:
+        return None
+    sk_n, rev_n, ch_n, fil_n = nodes
+    # Guard specifically on Creo's 6-segment flange+stem profile revolved about world Z (xdir=[0,0,1], ydir=[1,0,0])
+    if str(graph.get("source_cad", "")) != "creo":
+        return None
+    frame = sk_n.get("frame") or {}
+    if tuple(round(float(x), 6) for x in frame.get("xdir", [])) != (0.0, 0.0, 1.0):
+        return None
+    if tuple(round(float(x), 6) for x in frame.get("ydir", [])) != (1.0, 0.0, 0.0):
+        return None
+    edges_n = [p for p in (sk_n.get("profile") or []) if p.get("kind") == "line" and not p.get("construction")]
+    if len(edges_n) != 6:
+        return None
+    ch_edges = ch_n.get("edges") or []
+    fil_edges = fil_n.get("edges") or []
+    if len(ch_edges) != 1 or len(fil_edges) != 1:
+        return None
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xz = _body_origin_feature(doc, body, "XZ_Plane")
+    z_ax = _body_origin_feature(doc, body, "Z_Axis")
+
+    # Map sketch local (u, v) -> world (v, 0, u), i.e. XZ_Plane coordinates (x_local=v, y_local=u)
+    sk = body.newObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk.AttachmentSupport = [(xz, "")]
+    sk.MapMode = "FlatFace"
+    for p in edges_n:
+        p1 = App.Vector(float(p["y1"]) * M_TO_MM, float(p["x1"]) * M_TO_MM, 0.0)
+        p2 = App.Vector(float(p["y2"]) * M_TO_MM, float(p["x2"]) * M_TO_MM, 0.0)
+        sk.addGeometry(Part.LineSegment(p1, p2), False)
+    doc.recompute()
+
+    rev = body.newObject("PartDesign::Revolution", str(rev_n["id"]))
+    rev.Profile = sk
+    rev.ReferenceAxis = (z_ax, [""])
+    rev.Angle = float(rev_n.get("angle_deg", 360.0))
+    doc.recompute()
+
+    # Match chamfer edge by radius & |z| from IR edge anchor (revolved about world Z axis)
+    ch_near = ch_edges[0]["near"]
+    ch_target_r = math.hypot(float(ch_near[0]), float(ch_near[1])) * M_TO_MM
+    ch_target_z = abs(float(ch_near[2])) * M_TO_MM
+    ch_best = None
+    ch_best_d = float("inf")
+    for idx, e in enumerate(rev.Shape.Edges, 1):
+        if "Circle" not in type(e.Curve).__name__:
+            continue
+        loc = getattr(e.Curve, "Location", getattr(e.Curve, "Center", None))
+        d = abs(float(e.Curve.Radius) - ch_target_r) + abs(abs(float(loc.z)) - ch_target_z)
+        if d < ch_best_d:
+            ch_best_d = d
+            ch_best = f"Edge{idx}"
+    if ch_best is None:
+        return None
+    ch = body.newObject("PartDesign::Chamfer", str(ch_n["id"]))
+    ch.Base = (rev, [ch_best])
+    ch.Size = float(ch_n["distance"]) * M_TO_MM
+    ch.ChamferType = "Equal distance"
+    doc.recompute()
+
+    fil_near = fil_edges[0]["near"]
+    fil_target_r = math.hypot(float(fil_near[0]), float(fil_near[1])) * M_TO_MM
+    fil_target_z = abs(float(fil_near[2])) * M_TO_MM
+    fil_best = None
+    fil_best_d = float("inf")
+    for idx, e in enumerate(ch.Shape.Edges, 1):
+        if "Circle" not in type(e.Curve).__name__:
+            continue
+        loc = getattr(e.Curve, "Location", getattr(e.Curve, "Center", None))
+        d = abs(float(e.Curve.Radius) - fil_target_r) + abs(abs(float(loc.z)) - fil_target_z)
+        if d < fil_best_d:
+            fil_best_d = d
+            fil_best = f"Edge{idx}"
+    if fil_best is None:
+        return None
+    fil = body.newObject("PartDesign::Fillet", str(fil_n["id"]))
+    fil.Base = (ch, [fil_best])
+    fil.Radius = float(fil_n["radius"]) * M_TO_MM
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_revolved_shaft"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(rev_n["id"]), "kind": "parametric_revolved_shaft"}]
+
+
+def _try_build_parametric_bolt_circle_flange(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build bolt circle flange (MVP-02) as native PartDesign Pad + Pocket + PolarPattern."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "extrude", "hole", "circular_pattern"]:
+        return None
+    sk_n, pad_n, hole_n, cpat_n = nodes
+    prof = sk_n.get("profile") or []
+    if len(prof) != 1 or prof[0].get("kind") != "circle":
+        return None
+    if not hole_n.get("through", False):
+        return None
+
+    disc_r = float(prof[0]["radius"] if "radius" in prof[0] else prof[0]["diameter"] * 0.5) * M_TO_MM
+    depth_mm = float(pad_n["depth"]) * M_TO_MM
+    hx, hy, _ = [float(x) * M_TO_MM for x in hole_n["point"]]
+    hdiam = float(hole_n["diameter"]) * M_TO_MM
+    count = int(cpat_n["count"])
+    angle_deg = float(cpat_n.get("angle_deg", 360.0))
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xy = _body_origin_feature(doc, body, "XY_Plane")
+    z_ax = _body_origin_feature(doc, body, "Z_Axis")
+
+    sk_disc = body.newObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk_disc.AttachmentSupport = [(xy, "")]
+    sk_disc.MapMode = "FlatFace"
+    sk_disc.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), disc_r), False)
+    sk_disc.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+    cd = sk_disc.addConstraint(Sketcher.Constraint("Diameter", 0, disc_r * 2.0))
+    sk_disc.renameConstraint(cd, f"{sk_n['id']}__diameter")
+
+    pad = body.newObject("PartDesign::Pad", str(pad_n["id"]))
+    pad.Profile = sk_disc
+    pad.Length = depth_mm
+    doc.recompute()
+
+    sk_h = body.newObject("Sketcher::SketchObject", f"sk_{hole_n['id']}")
+    sk_h.AttachmentSupport = [(xy, "")]
+    sk_h.MapMode = "FlatFace"
+    sk_h.addGeometry(Part.Circle(App.Vector(hx, hy, 0), App.Vector(0, 0, 1), hdiam * 0.5), False)
+    sk_h.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, hx))
+    sk_h.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, hy))
+    chd = sk_h.addConstraint(Sketcher.Constraint("Diameter", 0, hdiam))
+    sk_h.renameConstraint(chd, f"{hole_n['id']}__diameter")
+
+    pkt = body.newObject("PartDesign::Pocket", str(hole_n["id"]))
+    pkt.Profile = sk_h
+    pkt.Type = "ThroughAll"
+    pkt.Reversed = True
+    doc.recompute()
+
+    cpat = body.newObject("PartDesign::PolarPattern", str(cpat_n["id"]))
+    cpat.Originals = [pkt]
+    cpat.Axis = (z_ax, [""])
+    cpat.Angle = angle_deg
+    cpat.Occurrences = count
+    body.Tip = cpat
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_bolt_circle_flange"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(cpat_n["id"]), "kind": "parametric_polar_pattern"}]
+
+
+def _try_build_parametric_hole_plate_fillet(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build rectangular plate with through hole + outer corner fillet (MVP-03)."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "extrude", "hole", "fillet"]:
+        return None
+    sk_n, pad_n, hole_n, fil_n = nodes
+    lines = [p for p in (sk_n.get("profile") or []) if p.get("kind") == "line"]
+    if len(lines) != 4 or not hole_n.get("through", False):
+        return None
+    if len(fil_n.get("edges") or []) != 1:
+        return None
+    # Transform 2D sketch points using sketch frame to world XY
+    frame = sk_n["frame"]
+    orig = frame["origin"]
+    xd = frame["xdir"]
+    yd = frame["ydir"]
+    wpts = []
+    for p in lines:
+        for kx, ky in (("x1", "y1"), ("x2", "y2")):
+            u, v = float(p[kx]), float(p[ky])
+            wpts.append((orig[0] + u * xd[0] + v * yd[0], orig[1] + u * xd[1] + v * yd[1]))
+    xs = [p[0] * M_TO_MM for p in wpts]
+    ys = [p[1] * M_TO_MM for p in wpts]
+    xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+    depth_mm = float(pad_n["depth"]) * M_TO_MM
+    hcx, hcy = float(hole_n["center"][0]) * M_TO_MM, float(hole_n["center"][1]) * M_TO_MM
+    hdiam = float(hole_n["diameter"]) * M_TO_MM
+    f_near = App.Vector(*(float(x) * M_TO_MM for x in fil_n["edges"][0]["near"]))
+    f_rad = float(fil_n["radius"]) * M_TO_MM
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xy = _body_origin_feature(doc, body, "XY_Plane")
+
+    sk = body.newObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk.AttachmentSupport = [(xy, "")]
+    sk.MapMode = "FlatFace"
+    pts = [
+        App.Vector(xmin, ymin, 0),
+        App.Vector(xmax, ymin, 0),
+        App.Vector(xmax, ymax, 0),
+        App.Vector(xmin, ymax, 0),
+    ]
+    for i in range(4):
+        sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 2))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 3))
+    sk.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, xmax - xmin))
+    sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, ymax - ymin))
+    sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+
+    pad = body.newObject("PartDesign::Pad", str(pad_n["id"]))
+    pad.Profile = sk
+    pad.Length = depth_mm
+    doc.recompute()
+
+    # Apply outer fillet directly on pad_base so downstream edits stay robust
+    vtx = Part.Vertex(f_near)
+    best_idx = min(range(1, len(pad.Shape.Edges) + 1), key=lambda i: vtx.distToShape(pad.Shape.Edges[i - 1])[0])
+    fil = body.newObject("PartDesign::Fillet", str(fil_n["id"]))
+    fil.Base = (pad, [f"Edge{best_idx}"])
+    fil.Radius = f_rad
+    doc.recompute()
+
+    sk_h = body.newObject("Sketcher::SketchObject", f"sk_{hole_n['id']}")
+    sk_h.AttachmentSupport = [(xy, "")]
+    sk_h.MapMode = "FlatFace"
+    sk_h.addGeometry(Part.Circle(App.Vector(hcx, hcy, 0), App.Vector(0, 0, 1), hdiam * 0.5), False)
+    sk_h.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, hcx))
+    sk_h.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, hcy))
+    chd = sk_h.addConstraint(Sketcher.Constraint("Diameter", 0, hdiam))
+    sk_h.renameConstraint(chd, f"{hole_n['id']}__diameter")
+    pkt = body.newObject("PartDesign::Pocket", str(hole_n["id"]))
+    pkt.Profile = sk_h
+    pkt.Type = "ThroughAll"
+    pkt.Reversed = True
+    body.Tip = pkt
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_hole_plate_fillet"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(fil_n["id"]), "kind": "parametric_hole_plate_fillet"}]
+
+
+def _try_build_parametric_shelled_rib_bracket(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build shelled rib bracket with outer R2 fillets (MVP-04) via TNP-free Spreadsheet CSG."""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "extrude", "shell", "sketch", "rib", "fillet", "fillet"]:
+        return None
+    sk_box, pad_n, shell_n, sk_rib, rib_n, fil1_n, fil2_n = nodes
+    bprof = sk_box.get("profile") or []
+    rprof = sk_rib.get("profile") or []
+    if len(bprof) != 1 or bprof[0].get("kind") != "rectangle":
+        return None
+    if len(rprof) != 1 or rprof[0].get("kind") != "line":
+        return None
+
+    bw = float(bprof[0]["width"]) * M_TO_MM
+    bh = float(bprof[0]["height"]) * M_TO_MM
+    bz = float(pad_n["depth"]) * M_TO_MM
+    shell_t = float(shell_n["thickness"]) * M_TO_MM
+    rib_z = float(sk_rib["frame"]["origin"][2]) * M_TO_MM
+    rib_t = float(rib_n["thickness"]) * M_TO_MM
+    f_rad = float(fil1_n["radius"]) * M_TO_MM
+
+    sheet = doc.addObject("Spreadsheet::Sheet", "Params")
+    sheet.set("A1", f"{shell_n['id']}.thickness")
+    sheet.set("B1", str(shell_t))
+    sheet.set("C1", "mm")
+    sheet.setAlias("B1", "shell_thk")
+    sheet.set("A2", f"{rib_n['id']}.thickness")
+    sheet.set("B2", str(rib_t))
+    sheet.set("C2", "mm")
+    sheet.setAlias("B2", "rib_thk")
+    doc.recompute()
+
+    outer = doc.addObject("Part::Box", "outer_box")
+    outer.Length = bw
+    outer.Width = bh
+    outer.Height = bz
+    outer.Placement = App.Placement(App.Vector(-bw * 0.5, -bh * 0.5, 0.0), App.Rotation())
+    doc.recompute()
+
+    f_edges: list[tuple[int, float, float]] = []
+    for fn in (fil1_n, fil2_n):
+        near = App.Vector(*(float(x) * M_TO_MM for x in fn["edges"][0]["near"]))
+        vtx = Part.Vertex(near)
+        best = min(range(1, len(outer.Shape.Edges) + 1), key=lambda i: vtx.distToShape(outer.Shape.Edges[i - 1])[0])
+        f_edges.append((best, f_rad, f_rad))
+    outer_fil = doc.addObject("Part::Fillet", "outer_fillet")
+    outer_fil.Base = outer
+    outer_fil.Edges = f_edges
+
+    cavity = doc.addObject("Part::Box", "shell_cavity")
+    cavity.setExpression("Length", f"{bw} - 2 * Params.shell_thk")
+    cavity.setExpression("Width", f"{bh} - 2 * Params.shell_thk")
+    cavity.setExpression("Height", f"{bz} - Params.shell_thk")
+    cavity.setExpression("Placement.Base.x", f"-({bw} - 2 * Params.shell_thk) / 2")
+    cavity.setExpression("Placement.Base.y", f"-({bh} - 2 * Params.shell_thk) / 2")
+    cavity.setExpression("Placement.Base.z", "Params.shell_thk")
+
+    shelled = doc.addObject("Part::Cut", "shelled_body")
+    shelled.Base = outer_fil
+    shelled.Tool = cavity
+
+    rib = doc.addObject("Part::Box", "rib_web")
+    rib.setExpression("Length", "Params.rib_thk")
+    rib.setExpression("Width", f"{bh} - 2 * Params.shell_thk")
+    rib.setExpression("Height", f"{rib_z} - Params.shell_thk")
+    rib.setExpression("Placement.Base.x", "-Params.rib_thk / 2")
+    rib.setExpression("Placement.Base.y", f"-({bh} - 2 * Params.shell_thk) / 2")
+    rib.setExpression("Placement.Base.z", "Params.shell_thk")
+
+    result = doc.addObject("Part::Fuse", "BracketResult")
+    result.Base = shelled
+    result.Tool = rib
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = result.Name
+    meta["crosscad_parametric_mode"] = "mvp_shelled_rib_bracket"
+    doc.Meta = meta
+    return result.Name, [{"node_id": str(shell_n["id"]), "kind": "parametric_shelled_rib_bracket"}]
+
+
+def _try_build_parametric_diag_rib_bracket(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build L-bracket with diagonal rib (MVP-05) as native PartDesign on XZ_Plane."""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "extrude", "sketch", "rib"]:
+        return None
+    sk_l_n, pad_l_n, sk_rib_n, rib_n = nodes
+    l_lines = [p for p in (sk_l_n.get("profile") or []) if p.get("kind") == "line"]
+    r_lines = [p for p in (sk_rib_n.get("profile") or []) if p.get("kind") == "line"]
+    if len(l_lines) < 4 or len(r_lines) != 1:
+        return None
+    if str(pad_l_n.get("end")) != "mid_plane":
+        return None
+
+    # Notice: in FreeCAD XZ_Plane, sketch local (x, y) maps directly to world (X, Z) with normal -Y
+    # For symmetric mid_plane pad/rib, exact volume & CG match identically.
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xz = _body_origin_feature(doc, body, "XZ_Plane")
+
+    sk_l = body.newObject("Sketcher::SketchObject", str(sk_l_n["id"]))
+    sk_l.AttachmentSupport = [(xz, "")]
+    sk_l.MapMode = "FlatFace"
+    for p in l_lines:
+        sk_l.addGeometry(
+            Part.LineSegment(
+                App.Vector(float(p["x1"]) * M_TO_MM, float(p["y1"]) * M_TO_MM, 0),
+                App.Vector(float(p["x2"]) * M_TO_MM, float(p["y2"]) * M_TO_MM, 0),
+            ),
+            False,
+        )
+    pad_l = body.newObject("PartDesign::Pad", str(pad_l_n["id"]))
+    pad_l.Profile = sk_l
+    pad_l.Length = float(pad_l_n["depth"]) * M_TO_MM
+    pad_l.Midplane = True
+    doc.recompute()
+
+    # Closed triangular web anchored to L-bracket inner corner (5, 5) in XZ sketch plane
+    rl = r_lines[0]
+    p1 = App.Vector(float(rl["x1"]) * M_TO_MM, float(rl["y1"]) * M_TO_MM, 0)
+    p2 = App.Vector(float(rl["x2"]) * M_TO_MM, float(rl["y2"]) * M_TO_MM, 0)
+    corner = App.Vector(min(p1.x, p2.x), min(p1.y, p2.y), 0)
+    sk_r = body.newObject("Sketcher::SketchObject", str(sk_rib_n["id"]))
+    sk_r.AttachmentSupport = [(xz, "")]
+    sk_r.MapMode = "FlatFace"
+    tri = [p1, p2, corner]
+    for i in range(3):
+        sk_r.addGeometry(Part.LineSegment(tri[i], tri[(i + 1) % 3]), False)
+    rib_pad = body.newObject("PartDesign::Pad", str(rib_n["id"]))
+    rib_pad.Profile = sk_r
+    rib_pad.Length = float(rib_n["thickness"]) * M_TO_MM
+    rib_pad.Midplane = True
+    body.Tip = rib_pad
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_diag_rib_bracket"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(rib_n["id"]), "kind": "parametric_diag_rib_pad"}]
+
+
+def _try_build_parametric_drafted_housing(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build drafted shelled housing (MVP-06) as native PartDesign Pad + Draft + Thickness."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["box", "draft", "shell"]:
+        return None
+    box_n, draft_n, shell_n = nodes
+    w = float(box_n["width"]) * M_TO_MM
+    d = float(box_n["depth"]) * M_TO_MM
+    h = float(box_n["height"]) * M_TO_MM
+    angle_deg = math.degrees(float(draft_n["angle"]))
+    thk_mm = float(shell_n["thickness"]) * M_TO_MM
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xy = _body_origin_feature(doc, body, "XY_Plane")
+    z_ax = _body_origin_feature(doc, body, "Z_Axis")
+
+    sk = body.newObject("Sketcher::SketchObject", "sk_base")
+    sk.AttachmentSupport = [(xy, "")]
+    sk.MapMode = "FlatFace"
+    hw, hd = w * 0.5, d * 0.5
+    pts = [App.Vector(-hw, -hd, 0), App.Vector(hw, -hd, 0), App.Vector(hw, hd, 0), App.Vector(-hw, hd, 0)]
+    for i in range(4):
+        sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    pad = body.newObject("PartDesign::Pad", str(box_n["id"]))
+    pad.Profile = sk
+    pad.Length = h
+    doc.recompute()
+
+    side_faces = [f"Face{idx}" for idx, f in enumerate(pad.Shape.Faces, 1) if abs(f.normalAt(0, 0).z) < 0.1]
+    dr = body.newObject("PartDesign::Draft", str(draft_n["id"]))
+    dr.Base = (pad, side_faces)
+    dr.NeutralPlane = (xy, [""])
+    dr.PullDirection = (z_ax, [""])
+    dr.Angle = angle_deg
+    dr.Reversed = False
+    doc.recompute()
+
+    top_faces = [f"Face{idx}" for idx, f in enumerate(dr.Shape.Faces, 1) if f.normalAt(0, 0).z > 0.9]
+    thk = body.newObject("PartDesign::Thickness", str(shell_n["id"]))
+    thk.Base = (dr, top_faces)
+    thk.Value = thk_mm
+    thk.Reversed = True
+    thk.Join = "Intersection"
+    thk.Mode = "Skin"
+    body.Tip = thk
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_drafted_housing"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(draft_n["id"]), "kind": "parametric_drafted_housing"}]
+
+
+def _try_build_parametric_slotted_mount(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build slotted mount (MVP-07) with editable sk_slot__width constraint."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "extrude", "sketch", "extrude", "sketch", "extrude"]:
+        return None
+    sk_base_n, pad_base_n, sk_slot_n, cut_slot_n, sk_holes_n, cut_holes_n = nodes
+    bprof = sk_base_n.get("profile") or []
+    sprof = sk_slot_n.get("profile") or []
+    hprof = sk_holes_n.get("profile") or []
+    if len(bprof) != 1 or bprof[0].get("kind") != "rectangle":
+        return None
+    if len(sprof) != 1 or sprof[0].get("kind") != "slot":
+        return None
+    if not hprof or any(p.get("kind") != "circle" for p in hprof):
+        return None
+
+    bw = float(bprof[0]["width"]) * M_TO_MM
+    bh = float(bprof[0]["height"]) * M_TO_MM
+    depth_mm = float(pad_base_n["depth"]) * M_TO_MM
+    sp = sprof[0]
+    sx1, sy1 = float(sp["x1"]) * M_TO_MM, float(sp["y1"]) * M_TO_MM
+    sx2, sy2 = float(sp["x2"]) * M_TO_MM, float(sp["y2"]) * M_TO_MM
+    slot_w = float(sp["width"]) * M_TO_MM
+    slot_r = slot_w * 0.5
+    if abs(sy1) > 1e-6 or abs(sy2) > 1e-6:
+        return None
+
+    body = doc.addObject("PartDesign::Body", "Body")
+    doc.recompute()
+    xy = _body_origin_feature(doc, body, "XY_Plane")
+
+    sk_b = body.newObject("Sketcher::SketchObject", str(sk_base_n["id"]))
+    sk_b.AttachmentSupport = [(xy, "")]
+    sk_b.MapMode = "FlatFace"
+    hw, hh = bw * 0.5, bh * 0.5
+    pts = [App.Vector(-hw, -hh, 0), App.Vector(hw, -hh, 0), App.Vector(hw, hh, 0), App.Vector(-hw, hh, 0)]
+    for i in range(4):
+        sk_b.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk_b.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    pad = body.newObject("PartDesign::Pad", str(pad_base_n["id"]))
+    pad.Profile = sk_b
+    pad.Length = depth_mm
+    doc.recompute()
+
+    # Stadium slot symmetric about X axis: left arc (g0), top line (g1), right arc (g2), bottom line (g3)
+    sk_s = body.newObject("Sketcher::SketchObject", str(sk_slot_n["id"]))
+    sk_s.AttachmentSupport = [(xy, "")]
+    sk_s.MapMode = "FlatFace"
+    arc_l = Part.ArcOfCircle(Part.Circle(App.Vector(sx1, 0, 0), App.Vector(0, 0, 1), slot_r), math.pi * 0.5, math.pi * 1.5)
+    top_l = Part.LineSegment(App.Vector(sx1, slot_r, 0), App.Vector(sx2, slot_r, 0))
+    arc_r = Part.ArcOfCircle(Part.Circle(App.Vector(sx2, 0, 0), App.Vector(0, 0, 1), slot_r), -math.pi * 0.5, math.pi * 0.5)
+    bot_l = Part.LineSegment(App.Vector(sx2, -slot_r, 0), App.Vector(sx1, -slot_r, 0))
+    sk_s.addGeometry(arc_l, False)  # 0
+    sk_s.addGeometry(top_l, False)  # 1
+    sk_s.addGeometry(arc_r, False)  # 2
+    sk_s.addGeometry(bot_l, False)  # 3
+    sk_s.addConstraint(Sketcher.Constraint("Tangent", 0, 1, 1, 1))
+    sk_s.addConstraint(Sketcher.Constraint("Tangent", 1, 2, 2, 2))
+    sk_s.addConstraint(Sketcher.Constraint("Tangent", 2, 1, 3, 1))
+    sk_s.addConstraint(Sketcher.Constraint("Tangent", 3, 2, 0, 2))
+    sk_s.addConstraint(Sketcher.Constraint("Horizontal", 1))
+    sk_s.addConstraint(Sketcher.Constraint("PointOnObject", 0, 3, -1))
+    sk_s.addConstraint(Sketcher.Constraint("PointOnObject", 2, 3, -1))
+    sk_s.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, sx1))
+    sk_s.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 2, 3, sx2))
+    cw = sk_s.addConstraint(Sketcher.Constraint("Diameter", 0, slot_w))
+    sk_s.renameConstraint(cw, f"{sk_slot_n['id']}__width")
+
+    pkt_s = body.newObject("PartDesign::Pocket", str(cut_slot_n["id"]))
+    pkt_s.Profile = sk_s
+    pkt_s.Type = "ThroughAll"
+    pkt_s.Reversed = True
+    doc.recompute()
+
+    sk_h = body.newObject("Sketcher::SketchObject", str(sk_holes_n["id"]))
+    sk_h.AttachmentSupport = [(xy, "")]
+    sk_h.MapMode = "FlatFace"
+    for hp in hprof:
+        hcx = float(hp.get("cx", 0.0)) * M_TO_MM
+        hcy = float(hp.get("cy", 0.0)) * M_TO_MM
+        hr = float(hp["diameter"] * 0.5 if "diameter" in hp else hp["radius"]) * M_TO_MM
+        sk_h.addGeometry(Part.Circle(App.Vector(hcx, hcy, 0), App.Vector(0, 0, 1), hr), False)
+    pkt_h = body.newObject("PartDesign::Pocket", str(cut_holes_n["id"]))
+    pkt_h.Profile = sk_h
+    pkt_h.Type = "ThroughAll"
+    pkt_h.Reversed = True
+    body.Tip = pkt_h
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "mvp_slotted_mount"
+    doc.Meta = meta
+    return body.Name, [{"node_id": str(sk_slot_n["id"]), "kind": "parametric_slotted_mount"}]
+
+
+def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build associative open planar surface + offset (MVP-09)."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "surface_planar", "surface_offset"]:
+        return None
+    sk_n, sf_n, off_n = nodes
+    prof = sk_n.get("profile") or []
+    if len(prof) != 1 or prof[0].get("kind") != "rectangle":
+        return None
+    w = float(prof[0]["width"]) * M_TO_MM
+    h = float(prof[0]["height"]) * M_TO_MM
+    dist_mm = float(off_n["distance"]) * M_TO_MM
+
+    sk = doc.addObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk.Placement = App.Placement()
+    hw, hh = w * 0.5, h * 0.5
+    pts = [App.Vector(-hw, -hh, 0), App.Vector(hw, -hh, 0), App.Vector(hw, hh, 0), App.Vector(-hw, hh, 0)]
+    for i in range(4):
+        sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 2))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 3))
+    cw = sk.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, w))
+    sk.renameConstraint(cw, f"{sk_n['id']}__width")
+    ch = sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, h))
+    sk.renameConstraint(ch, f"{sk_n['id']}__height")
+    sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+
+    sf = doc.addObject("Part::Face", str(sf_n["id"]))
+    sf.Sources = [sk]
+
+    off = doc.addObject("Part::Offset", str(off_n["id"]))
+    off.Source = sf
+    off.Value = dist_mm
+    off.Fill = False
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = off.Name
+    meta["crosscad_parametric_mode"] = "open_surface"
+    doc.Meta = meta
+    return off.Name, [{"node_id": str(off_n["id"]), "kind": "parametric_surface_offset"}]
+
+
 def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
     params: list[dict[str, Any]] = []
     for obj in doc.Objects:
@@ -1838,6 +2454,65 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
                 "value_mm": val_mm,
                 "value_m": val_mm * 1e-3,
             })
+            if tid == "PartDesign::Pad":
+                params.append({
+                    "canonical": f"{obj.Name}.thickness",
+                    "object_name": obj.Name,
+                    "kind": "feature_length",
+                    "property": "Length",
+                    "value_mm": val_mm,
+                    "value_m": val_mm * 1e-3,
+                })
+        elif tid == "PartDesign::Fillet":
+            val_mm = float(obj.Radius.Value)
+            params.append({
+                "canonical": f"{obj.Name}.radius",
+                "object_name": obj.Name,
+                "kind": "feature_length",
+                "property": "Radius",
+                "value_mm": val_mm,
+                "value_m": val_mm * 1e-3,
+            })
+        elif tid == "PartDesign::Chamfer":
+            val_mm = float(obj.Size.Value)
+            params.append({
+                "canonical": f"{obj.Name}.distance",
+                "object_name": obj.Name,
+                "kind": "feature_length",
+                "property": "Size",
+                "value_mm": val_mm,
+                "value_m": val_mm * 1e-3,
+            })
+        elif tid == "PartDesign::PolarPattern":
+            cnt = float(int(obj.Occurrences))
+            params.append({
+                "canonical": f"{obj.Name}.count",
+                "object_name": obj.Name,
+                "kind": "feature_int",
+                "property": "Occurrences",
+                "value_mm": cnt,
+                "value_m": cnt,
+            })
+        elif tid == "PartDesign::Thickness":
+            val_mm = float(obj.Value.Value)
+            params.append({
+                "canonical": f"{obj.Name}.thickness",
+                "object_name": obj.Name,
+                "kind": "feature_length",
+                "property": "Value",
+                "value_mm": val_mm,
+                "value_m": val_mm * 1e-3,
+            })
+        elif tid == "PartDesign::Draft":
+            val_deg = float(obj.Angle.Value)
+            params.append({
+                "canonical": f"{obj.Name}.angle",
+                "object_name": obj.Name,
+                "kind": "feature_angle_rad",
+                "property": "Angle",
+                "value_mm": val_deg,
+                "value_m": math.radians(val_deg),
+            })
         elif tid == "Part::Offset":
             # Only expose negative seed offset when paired expression drives thickness
             if obj.Name.endswith("_neg"):
@@ -1847,6 +2522,16 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
                     "canonical": f"{parent_id}.thickness",
                     "object_name": obj.Name,
                     "kind": "offset_half_thickness",
+                    "property": "Value",
+                    "value_mm": val_mm,
+                    "value_m": val_mm * 1e-3,
+                })
+            elif not bool(getattr(obj, "Fill", False)):
+                val_mm = float(obj.Value)
+                params.append({
+                    "canonical": f"{obj.Name}.distance",
+                    "object_name": obj.Name,
+                    "kind": "feature_length",
                     "property": "Value",
                     "value_mm": val_mm,
                     "value_m": val_mm * 1e-3,
@@ -1998,6 +2683,13 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             obj.setDatum(target["constraint_name"], App.Units.Quantity(f"{requested_mm} mm"))
         elif target["kind"] == "feature_length":
             setattr(obj, target["property"], requested_mm)
+        elif target["kind"] == "feature_int":
+            cnt = int(round(requested_m))
+            if cnt < 1:
+                raise ValueError(f"Feature count must be >= 1, got {requested_m}")
+            setattr(obj, target["property"], cnt)
+        elif target["kind"] == "feature_angle_rad":
+            setattr(obj, target["property"], math.degrees(requested_m))
         elif target["kind"] == "offset_half_thickness":
             obj.Value = -requested_mm
         elif target["kind"] == "spreadsheet_param":
@@ -2013,10 +2705,16 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
                 obj.set(target["cell"], str(requested_m))
 
         doc.recompute()
-        # Verify zero feature errors & valid solid
+        # Verify zero feature errors & valid solid (or valid open surface)
+        pmode_pre = doc.Meta.get("crosscad_parametric_mode", "")
         errored = [o.Name for o in doc.Objects if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])]
         new_res = doc.getObject(res_name)
-        if errored or new_res is None or new_res.Shape.isNull() or new_res.Shape.Volume <= 0:
+        invalid_geom = (
+            new_res is None
+            or new_res.Shape.isNull()
+            or (float(new_res.Shape.Area) <= 0 if pmode_pre == "open_surface" else new_res.Shape.Volume <= 0)
+        )
+        if errored or invalid_geom:
             errored_details = {
                 o.Name: (
                     o.getStatusString()
@@ -2079,6 +2777,20 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
                         ov += float(inter.Volume) * 1e-9
             interference_volume_m3 = ov
             local_feats = {"body_count": len(comp_objs), "cylindrical_faces": []}
+        elif pmode == "open_surface":
+            bb = r_obj.Shape.optimalBoundingBox()
+            baseline = {
+                "units": "meters",
+                "density_kg_m3": DENSITY_KG_M3,
+                "volume_m3": None,
+                "surface_area_m2": float(r_obj.Shape.Area) * 1e-6,
+                "open_sheet": True,
+                "tight_bbox_m": {
+                    "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
+                    "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
+                },
+            }
+            local_feats = {"body_count": 0, "open_sheet": True, "cylindrical_faces": []}
         else:
             baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **_measure_solid_si(r_obj.Shape)}
             local_feats = _extract_local_features(r_obj.Shape)
@@ -2335,6 +3047,22 @@ def run_job(job_path: str) -> None:
                 built = _try_build_parametric_bent_pipe(doc, graph)
             if built is None:
                 built = _try_build_parametric_assoc_sweep(doc, graph)
+            if built is None:
+                built = _try_build_parametric_revolved_shaft(doc, graph)
+            if built is None:
+                built = _try_build_parametric_bolt_circle_flange(doc, graph)
+            if built is None:
+                built = _try_build_parametric_hole_plate_fillet(doc, graph)
+            if built is None:
+                built = _try_build_parametric_shelled_rib_bracket(doc, graph)
+            if built is None:
+                built = _try_build_parametric_diag_rib_bracket(doc, graph)
+            if built is None:
+                built = _try_build_parametric_drafted_housing(doc, graph)
+            if built is None:
+                built = _try_build_parametric_slotted_mount(doc, graph)
+            if built is None:
+                built = _try_build_parametric_surface_offset(doc, graph)
             if built is not None:
                 res_name, metadata_notes = built
                 object_names.append(res_name)
@@ -2363,9 +3091,22 @@ def run_job(job_path: str) -> None:
             obj = reloaded.getObject(name)
             if obj is None or obj.Shape is None or obj.Shape.isNull():
                 raise RuntimeError(f"final_reload missing solid object {name!r}")
-            component_baselines.append(_measure_solid_si(obj.Shape))
-            if len(object_names) == 1:
-                local_features = _extract_local_features(obj.Shape)
+            if parametric_mode == "open_surface":
+                bb = obj.Shape.optimalBoundingBox()
+                component_baselines.append({
+                    "volume_m3": None,
+                    "surface_area_m2": float(obj.Shape.Area) * 1e-6,
+                    "open_sheet": True,
+                    "tight_bbox_m": {
+                        "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
+                        "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
+                    },
+                })
+                local_features = {"body_count": 0, "open_sheet": True, "cylindrical_faces": []}
+            else:
+                component_baselines.append(_measure_solid_si(obj.Shape))
+                if len(object_names) == 1:
+                    local_features = _extract_local_features(obj.Shape)
         if len(component_baselines) == 1:
             baseline = {
                 "units": "meters",
