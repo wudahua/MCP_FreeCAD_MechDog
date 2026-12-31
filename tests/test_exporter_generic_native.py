@@ -830,6 +830,7 @@ sk_hex.AttachmentSupport = [(rev, f"Face{top_idx}")]
 sk_hex.MapMode = "FlatFace"
 sk_hex.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 2.0), False)
 pkt = doc.addObject("PartDesign::Pocket", "Pocket")
+pkt.BaseFeature = rev
 pkt.Profile = sk_hex
 pkt.Type = "Length"
 pkt.Length = 3.5
@@ -838,7 +839,7 @@ doc.recompute()
 # Pick outer top circular edge at radius 5, z=26 for Chamfer (BaseFeature set for FreeCAD 1.1.4)
 e_chm = max(
     range(1, len(pkt.Shape.Edges) + 1),
-    key=lambda i: (pkt.Shape.Edges[i - 1].CenterOfMass.z, pkt.Shape.Edges[i - 1].Length),
+    key=lambda i: (round(pkt.Shape.Edges[i - 1].CenterOfMass.z, 3), pkt.Shape.Edges[i - 1].Length),
 )
 chm = doc.addObject("PartDesign::Chamfer", "Chamfer")
 chm.BaseFeature = pkt
@@ -855,6 +856,28 @@ target_obj = chm
     assert rt["ok"], rt
     cmp_res = compare_against_baseline(expected, rt["baseline"])
     assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res
+
+    # Also verify _sketch_support_objs traces Part::Revolution even when pkt.BaseFeature is None (0.16 files)
+    fc_nobf = tmp_path / "iso4762_no_bf.FCStd"
+    run_nobf = run_headless(
+        f"""
+import FreeCAD as App, Part
+doc = App.openDocument({str(fc_path)!r})
+doc.getObject("Pocket").BaseFeature = None
+doc.saveAs({str(fc_nobf)!r})
+App.closeDocument(doc.Name)
+""",
+        60.0,
+        COMMAND,
+    )
+    assert run_nobf.get("success") and fc_nobf.is_file(), run_nobf
+    exp_nobf = export_fcstd_to_ir(fc_nobf, freecadcmd=COMMAND)
+    assert exp_nobf["ok"], exp_nobf
+    assert [n["type"] for n in exp_nobf["ir"]["nodes"] if n["type"] != "sketch"] == [
+        "revolve",
+        "extrude",
+        "chamfer",
+    ], exp_nobf["ir"]["nodes"]
 
 
 def test_generic_export_multifuse_with_nested_legacy_partdesign_roundtrip(tmp_path: Path) -> None:
