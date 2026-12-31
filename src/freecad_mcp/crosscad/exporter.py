@@ -9,7 +9,7 @@ from typing import Any
 
 import crosscad_ir as cx
 
-from ..headless import run_headless
+from ..headless import classify_kernel_crash, run_headless
 from .compiler import _resolve_freecadcmd
 
 _WORKER_PATH = Path(__file__).resolve().with_name("_freecad_worker.py")
@@ -39,12 +39,27 @@ def export_fcstd_to_ir(
         )
         run = run_headless(snippet, timeout, cmd)
         if not run.get("success") or not res_path.is_file():
-            return {
+            err_payload: dict[str, Any] = {
                 "ok": False,
+                "fcstd_path": str(src),
+                "code": "EXPORT_WORKER_FAILED",
                 "error": run.get("error") or "export worker did not produce result JSON",
                 "output": run.get("output", ""),
+                "returncode": run.get("returncode"),
             }
-        data = json.loads(res_path.read_text(encoding="utf-8"))
+            crash = classify_kernel_crash(run.get("returncode"), run.get("output", ""))
+            if crash is not None:
+                err_payload.update(crash)
+            return err_payload
+        try:
+            data = json.loads(res_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "fcstd_path": str(src),
+                "code": "EXPORT_WORKER_FAILED",
+                "error": f"Failed to parse export worker JSON: {exc}",
+            }
     if not data.get("ok", True) or "ir" not in data:
         return {
             "ok": False,
@@ -59,8 +74,25 @@ def export_fcstd_to_ir(
             "occt_version": data.get("occt_version"),
         }
     graph = data["ir"]
-    rep = cx.validate(graph)
-    valid_ok = len(rep.errors) == 0
+    rep = cx.validate(graph, profile="1.4")
+    if rep.errors:
+        first_err = rep.errors[0]
+        first_code = str(first_err.get("code") or "UNKNOWN")
+        return {
+            "ok": False,
+            "fcstd_path": str(src),
+            "code": f"L0_EXPORT_INVALID:{first_code}",
+            "parametric_mode": data.get("parametric_mode"),
+            "error": f"Exported IR failed L0 validation ({first_code}): {first_err.get('message', '')}",
+            "ir": graph,
+            "validation": rep.to_dict(),
+            "object_types": data.get("object_types", {}),
+            "unsupported_types": data.get("unsupported_types", []),
+            "out_ir": None,
+            "freecad_version": data.get("freecad_version"),
+            "occt_version": data.get("occt_version"),
+        }
+    valid_ok = True
     if out_ir and valid_ok:
         out_path = Path(out_ir).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)

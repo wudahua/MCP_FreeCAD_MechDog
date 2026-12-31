@@ -7,12 +7,12 @@
     "url": "https://github.com/wudahua/MCP_FreeCAD_MechDog",
     "source": "github"
   },
-  "version": "0.4.2",
+  "version": "0.5.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "freecad-mcp",
-      "version": "0.4.2",
+      "version": "0.5.0",
       "transport": {
         "type": "stdio"
       }

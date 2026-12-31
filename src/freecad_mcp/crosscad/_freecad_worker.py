@@ -628,6 +628,26 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
                 shifted = face.copy()
                 shifted.translate(_to_vec(_v_scale(direction, -0.5)))
                 tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0))))
+            elif end_cond in ("up_to_next", "up_to_surface"):
+                if isinstance(node.get("depth"), (int, float)) and float(node["depth"]) > 0.0:
+                    depth_mm = float(node["depth"]) * M_TO_MM
+                elif active_solid is not None:
+                    bb = active_solid.BoundBox
+                    depth_mm = (
+                        abs(direction[0]) * bb.XLength
+                        + abs(direction[1]) * bb.YLength
+                        + abs(direction[2]) * bb.ZLength
+                    )
+                    if depth_mm <= 1e-6:
+                        depth_mm = _shape_span(active_solid)
+                else:
+                    raise ValueError(f"extrude {nid!r} end={end_cond!r} requires depth or active solid")
+                if op == "cut":
+                    shifted = face.copy()
+                    shifted.translate(_to_vec(_v_scale(direction, -0.1)))
+                    tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1))))
+                else:
+                    tool = _solid_clean(face.extrude(_to_vec(_v_scale(direction, depth_mm))))
             else:
                 depth_mm = float(node["depth"]) * M_TO_MM
                 if op == "cut":
@@ -712,23 +732,32 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
         elif ntype == "circular_pattern":
             if active_solid is None:
                 raise ValueError(f"circular_pattern {nid!r} has no active solid")
-            feat_id = str(node.get("feature") or "")
-            if feat_id not in feature_tools:
-                raise ValueError(f"circular_pattern {nid!r} references unknown feature {feat_id!r}")
-            op, seed_tools = feature_tools[feat_id]
+            feat_ids = [str(f) for f in (node.get("features") or [])]
+            if not feat_ids and node.get("feature"):
+                feat_ids = [str(node["feature"])]
             count = int(node["count"])
             angle_deg = float(node.get("angle_deg", 360.0))
             step_deg = 360.0 / count if abs(angle_deg - 360.0) < 1e-6 else angle_deg / max(count - 1, 1)
             ax_pt, ax_dir = _rotation_axis_from_spec(node.get("axis") or {})
-            for k in range(1, count):
-                ang = k * step_deg
-                for st in seed_tools:
-                    inst = st.copy()
-                    inst.rotate(ax_pt, ax_dir, ang)
-                    if op == "cut":
-                        active_solid = _solid_clean(active_solid.cut(inst))
-                    else:
-                        active_solid = _solid_clean(active_solid.fuse(inst))
+            combined_tools: list[Part.Shape] = []
+            last_op = "boss"
+            for feat_id in feat_ids:
+                if feat_id not in feature_tools:
+                    raise ValueError(f"circular_pattern {nid!r} references unknown feature {feat_id!r}")
+                op, seed_tools = feature_tools[feat_id]
+                last_op = op
+                combined_tools.extend(seed_tools)
+                for k in range(1, count):
+                    ang = k * step_deg
+                    for st in seed_tools:
+                        inst = st.copy()
+                        inst.rotate(ax_pt, ax_dir, ang)
+                        combined_tools.append(inst)
+                        if op == "cut":
+                            active_solid = _solid_clean(active_solid.cut(inst))
+                        else:
+                            active_solid = _solid_clean(active_solid.fuse(inst))
+            feature_tools[nid] = (last_op, combined_tools)
             bodies[nid] = active_solid
 
         elif ntype == "fillet":
@@ -3482,6 +3511,8 @@ _GENERIC_IGNORE_TYPES = frozenset({
     "App::Origin",
     "App::Plane",
     "App::Line",
+    "App::Point",
+    "App::Placement",
     "App::DocumentObjectGroup",
     "App::GeoFeatureGroup",
     "App::Part",
@@ -3512,18 +3543,28 @@ _SUPPORTED_PARTDESIGN_TYPES = frozenset({
     "PartDesign::PolarPattern",
     "PartDesign::LinearPattern",
     "PartDesign::Mirrored",
+    "PartDesign::MultiTransform",
     "PartDesign::Thickness",
     "PartDesign::AdditiveLoft",
     "PartDesign::AdditivePipe",
 })
 _SUPPORTED_PART_TYPES = frozenset({
     "Sketcher::SketchObject",
+    "Part::Part2DObjectPython",
+    "Part::Circle",
+    "Part::RegularPolygon",
+    "Part::Line",
+    "Part::Ellipse",
     "Part::Box",
     "Part::Cylinder",
     "Part::Cone",
     "Part::Sphere",
     "Part::Extrusion",
     "Part::Revolution",
+    "Part::Sweep",
+    "Part::Loft",
+    "Part::Thickness",
+    "Part::Compound",
     "Part::Cut",
     "Part::Fuse",
     "Part::MultiFuse",
@@ -3534,6 +3575,14 @@ _SUPPORTED_PART_TYPES = frozenset({
     "Part::Face",
     "Part::Offset",
     "Part::Mirroring",
+})
+_PROFILE_2D_TYPES = frozenset({
+    "Sketcher::SketchObject",
+    "Part::Part2DObjectPython",
+    "Part::Circle",
+    "Part::RegularPolygon",
+    "Part::Line",
+    "Part::Ellipse",
 })
 
 
@@ -3597,6 +3646,107 @@ def _qty_mm(val: Any) -> float:
     return float(val.Value) if hasattr(val, "Value") else float(val)
 
 
+def _extract_edges_profile_si(edges: list[Part.Edge], inv_pl: App.Placement) -> list[dict[str, Any]]:
+    prims: list[dict[str, Any]] = []
+    for e in edges:
+        cname = type(e.Curve).__name__
+        if "Line" in cname:
+            p1 = inv_pl.multVec(e.valueAt(e.FirstParameter))
+            p2 = inv_pl.multVec(e.valueAt(e.LastParameter))
+            if p1.distanceToPoint(p2) <= 1e-6:
+                continue
+            prims.append({
+                "kind": "line",
+                "x1": _clean_zero(float(p1.x) * 1e-3),
+                "y1": _clean_zero(float(p1.y) * 1e-3),
+                "x2": _clean_zero(float(p2.x) * 1e-3),
+                "y2": _clean_zero(float(p2.y) * 1e-3),
+            })
+        elif "Circle" in cname:
+            r_mm = float(e.Curve.Radius)
+            if r_mm <= 1e-6:
+                continue
+            if e.isClosed():
+                loc = getattr(e.Curve, "Location", getattr(e.Curve, "Center", App.Vector(0, 0, 0)))
+                cl = inv_pl.multVec(loc)
+                prims.append({
+                    "kind": "circle",
+                    "cx": _clean_zero(float(cl.x) * 1e-3),
+                    "cy": _clean_zero(float(cl.y) * 1e-3),
+                    "diameter": _clean_zero(r_mm * 2.0 * 1e-3),
+                })
+            else:
+                p1 = inv_pl.multVec(e.valueAt(e.FirstParameter))
+                pm = inv_pl.multVec(e.valueAt(0.5 * (e.FirstParameter + e.LastParameter)))
+                p2 = inv_pl.multVec(e.valueAt(e.LastParameter))
+                if (
+                    p1.distanceToPoint(p2) <= 1e-6
+                    or p1.distanceToPoint(pm) <= 1e-6
+                    or pm.distanceToPoint(p2) <= 1e-6
+                ):
+                    continue
+                cross_z = (pm.x - p1.x) * (p2.y - p1.y) - (pm.y - p1.y) * (p2.x - p1.x)
+                if abs(cross_z) <= 1e-9:
+                    prims.append({
+                        "kind": "line",
+                        "x1": _clean_zero(float(p1.x) * 1e-3),
+                        "y1": _clean_zero(float(p1.y) * 1e-3),
+                        "x2": _clean_zero(float(p2.x) * 1e-3),
+                        "y2": _clean_zero(float(p2.y) * 1e-3),
+                    })
+                else:
+                    prims.append({
+                        "kind": "arc_3point",
+                        "x1": _clean_zero(float(p1.x) * 1e-3),
+                        "y1": _clean_zero(float(p1.y) * 1e-3),
+                        "xm": _clean_zero(float(pm.x) * 1e-3),
+                        "ym": _clean_zero(float(pm.y) * 1e-3),
+                        "x2": _clean_zero(float(p2.x) * 1e-3),
+                        "y2": _clean_zero(float(p2.y) * 1e-3),
+                    })
+        elif "Ellipse" in cname:
+            maj = float(e.Curve.MajorRadius)
+            mnr = float(e.Curve.MinorRadius)
+            if maj <= 1e-6 or mnr <= 1e-6:
+                continue
+            if e.isClosed():
+                c_loc = getattr(e.Curve, "Location", getattr(e.Curve, "Center", App.Vector(0, 0, 0)))
+                xax = e.Curve.XAxis
+                yax = e.Curve.YAxis
+                cl = inv_pl.multVec(c_loc)
+                p1 = inv_pl.multVec(c_loc.add(xax * maj))
+                p2 = inv_pl.multVec(c_loc.add(yax * mnr))
+                prims.append({
+                    "kind": "ellipse",
+                    "cx": _clean_zero(float(cl.x) * 1e-3),
+                    "cy": _clean_zero(float(cl.y) * 1e-3),
+                    "x1": _clean_zero(float(p1.x) * 1e-3),
+                    "y1": _clean_zero(float(p1.y) * 1e-3),
+                    "x2": _clean_zero(float(p2.x) * 1e-3),
+                    "y2": _clean_zero(float(p2.y) * 1e-3),
+                })
+            else:
+                closed = False
+                n_pts = 11
+                u0, u1 = float(e.FirstParameter), float(e.LastParameter)
+                pts = []
+                for k in range(n_pts):
+                    pv = inv_pl.multVec(e.valueAt(u0 + (u1 - u0) * (k / (n_pts - 1))))
+                    pts.append([_clean_zero(float(pv.x) * 1e-3), _clean_zero(float(pv.y) * 1e-3)])
+                prims.append({"kind": "spline", "points": pts, "closed": closed})
+        elif "BSpline" in cname or "Bezier" in cname:
+            closed = bool(e.isClosed())
+            n_pts = 9
+            u0, u1 = float(e.FirstParameter), float(e.LastParameter)
+            denom = n_pts if closed else (n_pts - 1)
+            pts = []
+            for k in range(n_pts):
+                pv = inv_pl.multVec(e.valueAt(u0 + (u1 - u0) * (k / denom)))
+                pts.append([_clean_zero(float(pv.x) * 1e-3), _clean_zero(float(pv.y) * 1e-3)])
+            prims.append({"kind": "spline", "points": pts, "closed": closed})
+    return prims
+
+
 def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
     prims: list[dict[str, Any]] = []
     geoms = getattr(sk, "Geometry", None) or []
@@ -3623,25 +3773,45 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 "y2": _clean_zero(float(p2.y) * 1e-3),
             })
         elif tname == "Circle":
+            r_mm = float(g.Radius)
+            if r_mm <= 1e-6:
+                continue
             c = g.Center
             prims.append({
                 "kind": "circle",
                 "cx": _clean_zero(float(c.x) * 1e-3),
                 "cy": _clean_zero(float(c.y) * 1e-3),
-                "diameter": _clean_zero(float(g.Radius) * 2.0 * 1e-3),
+                "diameter": _clean_zero(r_mm * 2.0 * 1e-3),
             })
         elif tname == "ArcOfCircle":
             p1, p2 = g.StartPoint, g.EndPoint
             pm = g.value(0.5 * (float(g.FirstParameter) + float(g.LastParameter)))
-            prims.append({
-                "kind": "arc_3point",
-                "x1": _clean_zero(float(p1.x) * 1e-3),
-                "y1": _clean_zero(float(p1.y) * 1e-3),
-                "xm": _clean_zero(float(pm.x) * 1e-3),
-                "ym": _clean_zero(float(pm.y) * 1e-3),
-                "x2": _clean_zero(float(p2.x) * 1e-3),
-                "y2": _clean_zero(float(p2.y) * 1e-3),
-            })
+            if (
+                float(getattr(g, "Radius", 1.0)) <= 1e-6
+                or p1.distanceToPoint(p2) <= 1e-6
+                or p1.distanceToPoint(pm) <= 1e-6
+                or pm.distanceToPoint(p2) <= 1e-6
+            ):
+                continue
+            cross_z = (pm.x - p1.x) * (p2.y - p1.y) - (pm.y - p1.y) * (p2.x - p1.x)
+            if abs(cross_z) <= 1e-9:
+                prims.append({
+                    "kind": "line",
+                    "x1": _clean_zero(float(p1.x) * 1e-3),
+                    "y1": _clean_zero(float(p1.y) * 1e-3),
+                    "x2": _clean_zero(float(p2.x) * 1e-3),
+                    "y2": _clean_zero(float(p2.y) * 1e-3),
+                })
+            else:
+                prims.append({
+                    "kind": "arc_3point",
+                    "x1": _clean_zero(float(p1.x) * 1e-3),
+                    "y1": _clean_zero(float(p1.y) * 1e-3),
+                    "xm": _clean_zero(float(pm.x) * 1e-3),
+                    "ym": _clean_zero(float(pm.y) * 1e-3),
+                    "x2": _clean_zero(float(p2.x) * 1e-3),
+                    "y2": _clean_zero(float(p2.y) * 1e-3),
+                })
         elif tname == "BSplineCurve":
             poles = g.getPoles()
             closed = bool(g.isClosed())
@@ -3655,9 +3825,11 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 pts.append([_clean_zero(float(pv.x) * 1e-3), _clean_zero(float(pv.y) * 1e-3)])
             prims.append({"kind": "spline", "points": pts, "closed": closed})
         elif tname == "Ellipse":
-            c = g.Center
             maj = float(g.MajorRadius)
             mnr = float(g.MinorRadius)
+            if maj <= 1e-6 or mnr <= 1e-6:
+                continue
+            c = g.Center
             xax = g.XAxis
             yax = g.YAxis
             p1 = c.add(xax * maj)
@@ -3673,55 +3845,111 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
             })
 
     if not prims and getattr(sk, "Shape", None) is not None and not sk.Shape.isNull():
-        inv = _obj_global_placement(sk).inverse()
-        for e in sk.Shape.Edges:
-            cname = type(e.Curve).__name__
-            if "Line" in cname:
-                p1 = inv.multVec(e.valueAt(e.FirstParameter))
-                p2 = inv.multVec(e.valueAt(e.LastParameter))
-                if p1.distanceToPoint(p2) <= 1e-6:
-                    continue
-                prims.append({
-                    "kind": "line",
-                    "x1": _clean_zero(float(p1.x) * 1e-3),
-                    "y1": _clean_zero(float(p1.y) * 1e-3),
-                    "x2": _clean_zero(float(p2.x) * 1e-3),
-                    "y2": _clean_zero(float(p2.y) * 1e-3),
-                })
-            elif "Circle" in cname:
-                if e.isClosed():
-                    loc = getattr(e.Curve, "Location", getattr(e.Curve, "Center", App.Vector(0, 0, 0)))
-                    cl = inv.multVec(loc)
-                    prims.append({
-                        "kind": "circle",
-                        "cx": _clean_zero(float(cl.x) * 1e-3),
-                        "cy": _clean_zero(float(cl.y) * 1e-3),
-                        "diameter": _clean_zero(float(e.Curve.Radius) * 2.0 * 1e-3),
-                    })
-                else:
-                    p1 = inv.multVec(e.valueAt(e.FirstParameter))
-                    pm = inv.multVec(e.valueAt(0.5 * (e.FirstParameter + e.LastParameter)))
-                    p2 = inv.multVec(e.valueAt(e.LastParameter))
-                    prims.append({
-                        "kind": "arc_3point",
-                        "x1": _clean_zero(float(p1.x) * 1e-3),
-                        "y1": _clean_zero(float(p1.y) * 1e-3),
-                        "xm": _clean_zero(float(pm.x) * 1e-3),
-                        "ym": _clean_zero(float(pm.y) * 1e-3),
-                        "x2": _clean_zero(float(p2.x) * 1e-3),
-                        "y2": _clean_zero(float(p2.y) * 1e-3),
-                    })
-            elif "BSpline" in cname:
-                closed = bool(e.isClosed())
-                n_pts = 9
-                u0, u1 = float(e.FirstParameter), float(e.LastParameter)
-                denom = n_pts if closed else (n_pts - 1)
-                pts = []
-                for k in range(n_pts):
-                    pv = inv.multVec(e.valueAt(u0 + (u1 - u0) * (k / denom)))
-                    pts.append([_clean_zero(float(pv.x) * 1e-3), _clean_zero(float(pv.y) * 1e-3)])
-                prims.append({"kind": "spline", "points": pts, "closed": closed})
+        prims = _extract_edges_profile_si(list(sk.Shape.Edges), _obj_global_placement(sk).inverse())
     return prims
+
+
+def _planar_placement_from_shape(shape: Part.Shape, fallback_pl: App.Placement) -> App.Placement | None:
+    if shape.Faces:
+        f = shape.Faces[0]
+        if "plane" in type(f.Surface).__name__.lower():
+            u0, u1, v0, v1 = f.ParameterRange
+            um, vm = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+            fn = f.normalAt(um, vm)
+            if fn.Length > 1e-9:
+                fn.normalize()
+                orig = f.valueAt(um, vm)
+                ref_x = App.Vector(1.0, 0.0, 0.0) if abs(fn.x) < 0.9 else App.Vector(0.0, 1.0, 0.0)
+                y_ax = fn.cross(ref_x)
+                y_ax.normalize()
+                x_ax = y_ax.cross(fn)
+                x_ax.normalize()
+                return App.Placement(orig, App.Rotation(x_ax, y_ax, fn, "ZXY"))
+    # Verify all vertices lie coplanar with fallback_pl XY plane
+    vpts = [v.Point for v in shape.Vertexes]
+    if not vpts:
+        return fallback_pl
+    fn = fallback_pl.Rotation.multVec(App.Vector(0.0, 0.0, 1.0))
+    if all(abs(p.sub(fallback_pl.Base).dot(fn)) <= 1e-3 for p in vpts):
+        return fallback_pl
+    # Derive plane from 3 non-collinear sample points (edges midpoints included for circles)
+    samples = list(vpts)
+    for e in shape.Edges:
+        samples.append(e.valueAt(0.5 * (float(e.FirstParameter) + float(e.LastParameter))))
+        samples.append(e.valueAt(float(e.FirstParameter) + 0.25 * (float(e.LastParameter) - float(e.FirstParameter))))
+    p0 = samples[0]
+    p1 = next((p for p in samples[1:] if p.distanceToPoint(p0) > 1e-4), None)
+    if p1 is None:
+        return fallback_pl
+    d1 = p1.sub(p0)
+    d1.normalize()
+    n_vec = None
+    for p in samples[1:]:
+        cand = d1.cross(p.sub(p0))
+        if cand.Length > 1e-5:
+            cand.normalize()
+            n_vec = cand
+            break
+    if n_vec is None:
+        return fallback_pl
+    if not all(abs(p.sub(p0).dot(n_vec)) <= 1e-3 for p in samples):
+        return None
+    y_ax = n_vec.cross(d1)
+    y_ax.normalize()
+    return App.Placement(p0, App.Rotation(d1, y_ax, n_vec, "ZXY"))
+
+
+def _extract_2d_profile_and_frame(obj: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    if obj is None:
+        return None
+    tid = getattr(obj, "TypeId", "")
+    if tid == "Sketcher::SketchObject":
+        pl = _obj_global_placement(obj)
+        prims = _extract_sketch_profile_si(obj)
+        if not prims:
+            return None
+        return _frame_from_placement(pl), prims
+    sh = getattr(obj, "Shape", None)
+    if sh is None or sh.isNull() or len(getattr(sh, "Solids", []) or []) > 0:
+        return None
+    edges = list(getattr(sh, "Edges", []) or [])
+    if not edges:
+        return None
+    if tid in _PROFILE_2D_TYPES or tid.startswith("Part::"):
+        pl = _planar_placement_from_shape(sh, _obj_global_placement(obj))
+        if pl is None:
+            return None
+        prims = _extract_edges_profile_si(edges, pl.inverse())
+        if not prims:
+            return None
+        return _frame_from_placement(pl), prims
+    return None
+
+
+def _build_profile_sketch_node(
+    src_obj: Any, used_ids: set[str], prefix: str = "sk"
+) -> tuple[dict[str, Any] | None, str | None]:
+    extracted = _extract_2d_profile_and_frame(src_obj)
+    if extracted is None:
+        return None, None
+    frame, prims = extracted
+    sid = _sanitize_ir_id(getattr(src_obj, "Name", prefix), used_ids, prefix=prefix)
+    node = {
+        "id": sid,
+        "type": "sketch",
+        "ref": {"datum": "front", "offset": 0.0},
+        "frame": frame,
+        "profile": prims,
+    }
+    return node, sid
+
+
+def _mark_origin_anchor_if_zero(anchor: dict[str, Any]) -> dict[str, Any]:
+    near = anchor.get("near")
+    if isinstance(near, list) and len(near) == 3:
+        if math.sqrt(near[0] * near[0] + near[1] * near[1] + near[2] * near[2]) <= 1e-7:
+            anchor["origin_anchor_verified"] = True
+    return anchor
 
 
 def _edge_anchor_from_edge(e: Part.Edge, world_pl: App.Placement) -> dict[str, Any]:
@@ -3744,7 +3972,7 @@ def _edge_anchor_from_edge(e: Part.Edge, world_pl: App.Placement) -> dict[str, A
         if dw.Length > 1e-12:
             dw.normalize()
             anchor["dir"] = [_clean_zero(float(dw.x)), _clean_zero(float(dw.y)), _clean_zero(float(dw.z))]
-    return anchor
+    return _mark_origin_anchor_if_zero(anchor)
 
 
 def _edge_anchors_from_base(base_obj: Any, subnames: list[str], body_pl: App.Placement | None = None) -> list[dict[str, Any]]:
@@ -3792,8 +4020,191 @@ def _face_anchors_from_base(base_obj: Any, subnames: list[str], body_pl: App.Pla
         elif "cylinder" in sname:
             anchor["kind"] = "cylinder"
             anchor["radius"] = _clean_zero(float(f.Surface.Radius) * 1e-3)
-        out.append(anchor)
+        out.append(_mark_origin_anchor_if_zero(anchor))
     return out
+
+
+def _resolve_axis_world(ref: Any, sk: Any = None, body_pl: App.Placement | None = None) -> tuple[list[float], list[float]]:
+    """Resolve world-space (point_m, unit_dir) from FreeCAD Axis / Direction / ReferenceAxis tuple."""
+    bpl = body_pl if body_pl is not None else App.Placement()
+    if isinstance(ref, tuple) and len(ref) == 2:
+        ax_obj, subs = ref
+        sub = subs[0] if isinstance(subs, (list, tuple)) and subs else ""
+        if sub in ("H_Axis", "V_Axis", "N_Axis") and ax_obj is not None:
+            ax_pl = _obj_global_placement(ax_obj)
+            local_v = {"H_Axis": App.Vector(1, 0, 0), "V_Axis": App.Vector(0, 1, 0), "N_Axis": App.Vector(0, 0, 1)}[sub]
+            wv = ax_pl.Rotation.multVec(local_v)
+            wp = ax_pl.Base
+            if wv.Length > 1e-12:
+                wv.normalize()
+                return (
+                    [_clean_zero(float(wp.x) * 1e-3), _clean_zero(float(wp.y) * 1e-3), _clean_zero(float(wp.z) * 1e-3)],
+                    [_clean_zero(float(wv.x)), _clean_zero(float(wv.y)), _clean_zero(float(wv.z))],
+                )
+        if sub.startswith("Axis") and ax_obj is not None and getattr(ax_obj, "TypeId", "") == "Sketcher::SketchObject":
+            try:
+                aidx = int(sub[4:])
+                geoms = getattr(ax_obj, "Geometry", []) or []
+                get_c = getattr(ax_obj, "getConstruction", None)
+                constr = [g for i, g in enumerate(geoms) if callable(get_c) and get_c(i) and type(g).__name__ == "LineSegment"]
+                if 0 <= aidx < len(constr):
+                    ax_pl = _obj_global_placement(ax_obj)
+                    p1 = ax_pl.multVec(constr[aidx].StartPoint)
+                    p2 = ax_pl.multVec(constr[aidx].EndPoint)
+                    dv = p2.sub(p1)
+                    if dv.Length > 1e-9:
+                        dv.normalize()
+                        return (
+                            [_clean_zero(float(p1.x) * 1e-3), _clean_zero(float(p1.y) * 1e-3), _clean_zero(float(p1.z) * 1e-3)],
+                            [_clean_zero(float(dv.x)), _clean_zero(float(dv.y)), _clean_zero(float(dv.z))],
+                        )
+            except Exception:
+                pass
+        if sub.startswith("Edge") and ax_obj is not None and getattr(ax_obj, "Shape", None) is not None:
+            try:
+                eidx = int(sub[4:]) - 1
+                if 0 <= eidx < len(ax_obj.Shape.Edges):
+                    edge = ax_obj.Shape.Edges[eidx]
+                    if "line" in type(edge.Curve).__name__.lower():
+                        p1 = bpl.multVec(edge.valueAt(edge.FirstParameter))
+                        dv = bpl.Rotation.multVec(edge.Curve.Direction)
+                        if dv.Length > 1e-9:
+                            dv.normalize()
+                            return (
+                                [_clean_zero(float(p1.x) * 1e-3), _clean_zero(float(p1.y) * 1e-3), _clean_zero(float(p1.z) * 1e-3)],
+                                [_clean_zero(float(dv.x)), _clean_zero(float(dv.y)), _clean_zero(float(dv.z))],
+                            )
+            except Exception:
+                pass
+        if sub.startswith("Face") and ax_obj is not None and getattr(ax_obj, "Shape", None) is not None:
+            try:
+                fidx = int(sub[4:]) - 1
+                if 0 <= fidx < len(ax_obj.Shape.Faces):
+                    face = ax_obj.Shape.Faces[fidx]
+                    if "plane" in type(face.Surface).__name__.lower():
+                        u0, u1, v0, v1 = face.ParameterRange
+                        um, vm = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+                        p1 = bpl.multVec(face.valueAt(um, vm))
+                        nv = bpl.Rotation.multVec(face.normalAt(um, vm))
+                        if nv.Length > 1e-9:
+                            nv.normalize()
+                            return (
+                                [_clean_zero(float(p1.x) * 1e-3), _clean_zero(float(p1.y) * 1e-3), _clean_zero(float(p1.z) * 1e-3)],
+                                [_clean_zero(float(nv.x)), _clean_zero(float(nv.y)), _clean_zero(float(nv.z))],
+                            )
+            except Exception:
+                pass
+        if ax_obj is not None:
+            role = getattr(ax_obj, "Role", "") or getattr(ax_obj, "Name", "")
+            vec_map = {
+                "X_Axis": App.Vector(1.0, 0.0, 0.0),
+                "Y_Axis": App.Vector(0.0, 1.0, 0.0),
+                "Z_Axis": App.Vector(0.0, 0.0, 1.0),
+            }
+            for k, v in vec_map.items():
+                if k in role:
+                    wv = bpl.Rotation.multVec(v)
+                    wp = bpl.Base
+                    wv.normalize()
+                    return (
+                        [_clean_zero(float(wp.x) * 1e-3), _clean_zero(float(wp.y) * 1e-3), _clean_zero(float(wp.z) * 1e-3)],
+                        [_clean_zero(float(wv.x)), _clean_zero(float(wv.y)), _clean_zero(float(wv.z))],
+                    )
+            if getattr(ax_obj, "TypeId", "") == "PartDesign::Line":
+                ax_pl = _obj_global_placement(ax_obj)
+                wv = ax_pl.Rotation.multVec(App.Vector(0.0, 0.0, 1.0))
+                wp = ax_pl.Base
+                if wv.Length > 1e-9:
+                    wv.normalize()
+                    return (
+                        [_clean_zero(float(wp.x) * 1e-3), _clean_zero(float(wp.y) * 1e-3), _clean_zero(float(wp.z) * 1e-3)],
+                        [_clean_zero(float(wv.x)), _clean_zero(float(wv.y)), _clean_zero(float(wv.z))],
+                    )
+    return ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+
+
+def _resolve_mirror_plane_spec(ref: Any, body_pl: App.Placement | None = None) -> dict[str, Any]:
+    bpl = body_pl if body_pl is not None else App.Placement()
+    if isinstance(ref, tuple) and len(ref) == 2:
+        mp_obj, subs = ref
+        sub = subs[0] if isinstance(subs, (list, tuple)) and subs else ""
+        if mp_obj is not None:
+            mname = getattr(mp_obj, "Role", "") or getattr(mp_obj, "Name", "")
+            is_identity_bpl = (bpl.Base.Length <= 1e-6 and abs(bpl.Rotation.Angle) <= 1e-6)
+            if is_identity_bpl:
+                if "XY_Plane" in mname or "BaseXYPlane" in mname:
+                    return {"datum": "front", "offset": 0.0}
+                if "XZ_Plane" in mname or "BaseXZPlane" in mname:
+                    return {"datum": "top", "offset": 0.0}
+                if "YZ_Plane" in mname or "BaseYZPlane" in mname:
+                    return {"datum": "right", "offset": 0.0}
+            if sub in ("H_Axis", "V_Axis") and getattr(mp_obj, "TypeId", "") == "Sketcher::SketchObject":
+                ax_pl = _obj_global_placement(mp_obj)
+                # Mirror across sketch line perpendicular to the other axis in sketch plane
+                local_n = App.Vector(0.0, 1.0, 0.0) if sub == "H_Axis" else App.Vector(1.0, 0.0, 0.0)
+                wn = ax_pl.Rotation.multVec(local_n)
+                wn.normalize()
+                return {
+                    "origin": [_clean_zero(float(ax_pl.Base.x) * 1e-3), _clean_zero(float(ax_pl.Base.y) * 1e-3), _clean_zero(float(ax_pl.Base.z) * 1e-3)],
+                    "normal": [_clean_zero(float(wn.x)), _clean_zero(float(wn.y)), _clean_zero(float(wn.z))],
+                }
+            if sub.startswith("Axis") and getattr(mp_obj, "TypeId", "") == "Sketcher::SketchObject":
+                try:
+                    aidx = int(sub[4:])
+                    geoms = getattr(mp_obj, "Geometry", []) or []
+                    get_c = getattr(mp_obj, "getConstruction", None)
+                    constr = [g for i, g in enumerate(geoms) if callable(get_c) and get_c(i) and type(g).__name__ == "LineSegment"]
+                    if 0 <= aidx < len(constr):
+                        ax_pl = _obj_global_placement(mp_obj)
+                        p1 = ax_pl.multVec(constr[aidx].StartPoint)
+                        p2 = ax_pl.multVec(constr[aidx].EndPoint)
+                        dv = p2.sub(p1)
+                        sn = ax_pl.Rotation.multVec(App.Vector(0.0, 0.0, 1.0))
+                        wn = sn.cross(dv)
+                        if wn.Length > 1e-9:
+                            wn.normalize()
+                            return {
+                                "origin": [_clean_zero(float(p1.x) * 1e-3), _clean_zero(float(p1.y) * 1e-3), _clean_zero(float(p1.z) * 1e-3)],
+                                "normal": [_clean_zero(float(wn.x)), _clean_zero(float(wn.y)), _clean_zero(float(wn.z))],
+                            }
+                except Exception:
+                    pass
+            if sub.startswith("Face") and getattr(mp_obj, "Shape", None) is not None:
+                try:
+                    fidx = int(sub[4:]) - 1
+                    if 0 <= fidx < len(mp_obj.Shape.Faces):
+                        face = mp_obj.Shape.Faces[fidx]
+                        if "plane" in type(face.Surface).__name__.lower():
+                            u0, u1, v0, v1 = face.ParameterRange
+                            um, vm = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+                            p1 = bpl.multVec(face.valueAt(um, vm))
+                            wn = bpl.Rotation.multVec(face.normalAt(um, vm))
+                            if wn.Length > 1e-9:
+                                wn.normalize()
+                                return {
+                                    "origin": [_clean_zero(float(p1.x) * 1e-3), _clean_zero(float(p1.y) * 1e-3), _clean_zero(float(p1.z) * 1e-3)],
+                                    "normal": [_clean_zero(float(wn.x)), _clean_zero(float(wn.y)), _clean_zero(float(wn.z))],
+                                }
+                except Exception:
+                    pass
+            if getattr(mp_obj, "TypeId", "") == "PartDesign::Plane":
+                pl = _obj_global_placement(mp_obj)
+                wn = pl.Rotation.multVec(App.Vector(0.0, 0.0, 1.0))
+                wn.normalize()
+                return {
+                    "origin": [_clean_zero(float(pl.Base.x) * 1e-3), _clean_zero(float(pl.Base.y) * 1e-3), _clean_zero(float(pl.Base.z) * 1e-3)],
+                    "normal": [_clean_zero(float(wn.x)), _clean_zero(float(wn.y)), _clean_zero(float(wn.z))],
+                }
+            # Fallback to origin planes with non-identity body placement
+            for key, local_n in (("XY_Plane", App.Vector(0, 0, 1)), ("XZ_Plane", App.Vector(0, 1, 0)), ("YZ_Plane", App.Vector(1, 0, 0))):
+                if key in mname:
+                    wn = bpl.Rotation.multVec(local_n)
+                    wn.normalize()
+                    return {
+                        "origin": [_clean_zero(float(bpl.Base.x) * 1e-3), _clean_zero(float(bpl.Base.y) * 1e-3), _clean_zero(float(bpl.Base.z) * 1e-3)],
+                        "normal": [_clean_zero(float(wn.x)), _clean_zero(float(wn.y)), _clean_zero(float(wn.z))],
+                    }
+    return {"datum": "right", "offset": 0.0}
 
 
 def _resolve_revolve_axis_local(feat: Any, sk: Any) -> dict[str, float]:
@@ -3812,35 +4223,30 @@ def _resolve_revolve_axis_local(feat: Any, sk: Any) -> dict[str, float]:
                 constr = [g for i, g in enumerate(geoms) if callable(getattr(sk, "getConstruction", None)) and sk.getConstruction(i) and type(g).__name__ == "LineSegment"]
                 if 0 <= aidx < len(constr):
                     p1, p2 = constr[aidx].StartPoint, constr[aidx].EndPoint
-                    return {
-                        "x1": _clean_zero(float(p1.x) * 1e-3),
-                        "y1": _clean_zero(float(p1.y) * 1e-3),
-                        "x2": _clean_zero(float(p2.x) * 1e-3),
-                        "y2": _clean_zero(float(p2.y) * 1e-3),
-                    }
+                    if p1.distanceToPoint(p2) > 1e-6:
+                        return {
+                            "x1": _clean_zero(float(p1.x) * 1e-3),
+                            "y1": _clean_zero(float(p1.y) * 1e-3),
+                            "x2": _clean_zero(float(p2.x) * 1e-3),
+                            "y2": _clean_zero(float(p2.y) * 1e-3),
+                        }
             except Exception:
                 pass
         if ax_obj is not None and sk is not None:
-            ax_name = getattr(ax_obj, "Name", "")
-            ax_role = getattr(ax_obj, "Role", "")
-            vec_map = {
-                "X_Axis": App.Vector(1, 0, 0),
-                "Y_Axis": App.Vector(0, 1, 0),
-                "Z_Axis": App.Vector(0, 0, 1),
-            }
-            w_dir = vec_map.get(ax_role) or vec_map.get(ax_name)
-            if w_dir is None and hasattr(ax_obj, "Placement"):
-                w_dir = _obj_global_placement(ax_obj).Rotation.multVec(App.Vector(1, 0, 0))
-            if w_dir is not None:
+            wp_m, wd = _resolve_axis_world(ref_ax, sk)
+            p_world = App.Vector(wp_m[0] * 1000.0, wp_m[1] * 1000.0, wp_m[2] * 1000.0)
+            w_dir = App.Vector(wd[0], wd[1], wd[2])
+            if w_dir.Length > 1e-9:
                 inv = _obj_global_placement(sk).inverse()
-                p0 = inv.multVec(App.Vector(0, 0, 0))
-                p1 = inv.multVec(w_dir * 10.0)
-                return {
-                    "x1": _clean_zero(float(p0.x) * 1e-3),
-                    "y1": _clean_zero(float(p0.y) * 1e-3),
-                    "x2": _clean_zero(float(p1.x) * 1e-3),
-                    "y2": _clean_zero(float(p1.y) * 1e-3),
-                }
+                p0 = inv.multVec(p_world)
+                p1 = inv.multVec(p_world.add(w_dir * 10.0))
+                if math.hypot(p1.x - p0.x, p1.y - p0.y) > 1e-6:
+                    return {
+                        "x1": _clean_zero(float(p0.x) * 1e-3),
+                        "y1": _clean_zero(float(p0.y) * 1e-3),
+                        "x2": _clean_zero(float(p1.x) * 1e-3),
+                        "y2": _clean_zero(float(p1.y) * 1e-3),
+                    }
     # Fallback for Part::Revolution (Axis vector + Base point in world coords)
     if hasattr(feat, "Axis") and sk is not None:
         base_pt = getattr(feat, "Base", App.Vector(0, 0, 0))
@@ -3848,13 +4254,32 @@ def _resolve_revolve_axis_local(feat: Any, sk: Any) -> dict[str, float]:
         inv = _obj_global_placement(sk).inverse()
         p0 = inv.multVec(base_pt)
         p1 = inv.multVec(base_pt.add(ax_v * 10.0))
-        return {
-            "x1": _clean_zero(float(p0.x) * 1e-3),
-            "y1": _clean_zero(float(p0.y) * 1e-3),
-            "x2": _clean_zero(float(p1.x) * 1e-3),
-            "y2": _clean_zero(float(p1.y) * 1e-3),
-        }
+        if math.hypot(p1.x - p0.x, p1.y - p0.y) > 1e-6:
+            return {
+                "x1": _clean_zero(float(p0.x) * 1e-3),
+                "y1": _clean_zero(float(p0.y) * 1e-3),
+                "x2": _clean_zero(float(p1.x) * 1e-3),
+                "y2": _clean_zero(float(p1.y) * 1e-3),
+            }
     return {"x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 1.0}
+
+
+def _is_dead_brep_obj(obj: Any, _seen: set[str] | None = None) -> bool:
+    seen = _seen if _seen is not None else set()
+    if obj is None or obj.Name in seen:
+        return True
+    seen.add(obj.Name)
+    tid = getattr(obj, "TypeId", "")
+    if tid in ("Part::Feature", "Mesh::Feature"):
+        return True
+    if tid == "Part::FeaturePython":
+        return len(getattr(obj, "OutList", []) or []) == 0
+    if tid == "Part::Compound":
+        links = list(getattr(obj, "Links", []) or [])
+        if not links:
+            return True
+        return all(_is_dead_brep_obj(lnk, seen) for lnk in links)
+    return False
 
 
 def _collect_shape_summary(objs: list[Any]) -> dict[str, Any]:
@@ -3884,6 +4309,21 @@ def _collect_shape_summary(objs: list[Any]) -> dict[str, Any]:
     }
 
 
+def _sketch_support_objs(sk: Any) -> list[Any]:
+    out: list[Any] = []
+    for attr in ("AttachmentSupport", "Support"):
+        raw = getattr(sk, attr, None)
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, tuple) and item and item[0] is not None:
+                    out.append(item[0])
+                elif hasattr(item, "Name"):
+                    out.append(item)
+        elif isinstance(raw, tuple) and raw and raw[0] is not None:
+            out.append(raw[0])
+    return out
+
+
 def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     """Export a metadata-free native FreeCAD document to CrossCAD-IR 1.4 or return structured GAP."""
     obj_types: dict[str, int] = {}
@@ -3908,7 +4348,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             "shape_summary": {"solid_count": 0, "face_count": 0, "volume_m3": 0.0, "surface_area_m2": 0.0},
         }
 
-    # Gather objects belonging to PartDesign bodies
+    # Gather objects owned by PartDesign bodies (so they are not re-exported as top-level roots)
     body_member_names: set[str] = set()
     for b in bodies:
         for m in getattr(b, "Group", []) or []:
@@ -3916,13 +4356,31 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
 
     top_geom = [o for o in geom_objs if o.Name not in body_member_names]
     has_parametric_body = any(
-        any(getattr(m, "TypeId", "") in _SUPPORTED_PARTDESIGN_TYPES and getattr(m, "TypeId", "") != "Sketcher::SketchObject" for m in (getattr(b, "Group", []) or []))
+        any(
+            getattr(m, "TypeId", "") in _SUPPORTED_PARTDESIGN_TYPES
+            and getattr(m, "TypeId", "") != "Sketcher::SketchObject"
+            for m in (getattr(b, "Group", []) or [])
+        )
         for b in bodies
     )
-    has_parametric_part = any(getattr(o, "TypeId", "") in _SUPPORTED_PART_TYPES and getattr(o, "TypeId", "") != "Sketcher::SketchObject" for o in top_geom)
-    all_dead = not has_parametric_body and not has_parametric_part and all(
-        getattr(o, "TypeId", "") in _DEAD_BREP_TYPES or getattr(o, "TypeId", "") == "Sketcher::SketchObject"
+    has_parametric_top = any(
+        (
+            (getattr(o, "TypeId", "") in _SUPPORTED_PARTDESIGN_TYPES and getattr(o, "TypeId", "") != "Sketcher::SketchObject")
+            or (
+                getattr(o, "TypeId", "") in _SUPPORTED_PART_TYPES
+                and getattr(o, "TypeId", "") not in _PROFILE_2D_TYPES
+                and not _is_dead_brep_obj(o)
+            )
+        )
         for o in top_geom
+    )
+    all_dead = (
+        not has_parametric_body
+        and not has_parametric_top
+        and all(
+            _is_dead_brep_obj(o) or getattr(o, "TypeId", "") in _PROFILE_2D_TYPES
+            for o in top_geom
+        )
     )
     if all_dead:
         return {
@@ -3931,7 +4389,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             "parametric_mode": "brep_only",
             "error": "Document contains only static B-Rep / mesh geometry without a parametric feature tree.",
             "object_types": obj_types,
-            "unsupported_types": sorted({getattr(o, "TypeId", "") for o in geom_objs if getattr(o, "TypeId", "") in _DEAD_BREP_TYPES}),
+            "unsupported_types": sorted({
+                getattr(o, "TypeId", "") for o in geom_objs if _is_dead_brep_obj(o)
+            }),
             "shape_summary": _collect_shape_summary(top_geom),
         }
 
@@ -3942,113 +4402,269 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     exported_objects: list[str] = []
     warnings: list[str] = []
 
-    def _emit_sketch(sk: Any, *, body_pl: App.Placement | None = None) -> str | None:
-        if sk.Name in id_map:
-            return id_map[sk.Name]
-        prims = _extract_sketch_profile_si(sk)
-        if not prims:
-            unsupported.add(f"empty_sketch:{sk.Name}")
+    def _emit_sketch_and_feature(src_sk: Any, feat_builder: Any) -> str | None:
+        """Atomically append [sketch_node, feature_node] so SKETCH_NOT_PRECEDING can never occur."""
+        sk_node, sid = _build_profile_sketch_node(src_sk, used_ids)
+        if sk_node is None or sid is None:
+            unsupported.add(f"empty_sketch:{getattr(src_sk, 'Name', 'unknown')}")
             return None
-        sid = _sanitize_ir_id(sk.Name, used_ids, prefix="sk")
-        id_map[sk.Name] = sid
-        pl = _obj_global_placement(sk)
-        nodes.append({
-            "id": sid,
-            "type": "sketch",
-            "ref": {"datum": "front", "offset": 0.0},
-            "frame": _frame_from_placement(pl),
-            "profile": prims,
-        })
-        return sid
+        fnode = feat_builder(sid)
+        if fnode is None:
+            return None
+        nodes.append(sk_node)
+        nodes.append(fnode)
+        return str(fnode["id"])
 
-    def _export_partdesign_body(body: Any) -> bool:
-        body_pl = _obj_global_placement(body)
-        group = list(getattr(body, "Group", []) or [])
-        tip = getattr(body, "Tip", None)
-        # Walk features up to Tip (skipping ignored helper types and dead sketches)
-        feats: list[Any] = []
-        for m in group:
-            mtid = getattr(m, "TypeId", "")
-            if _is_ignored_type(mtid) or mtid == "Sketcher::SketchObject":
-                continue
-            feats.append(m)
-            if tip is not None and m.Name == tip.Name:
-                break
-        if not feats:
-            # Check if body holds only a BaseFeature (dead B-Rep wrapped in Body)
-            bf = getattr(body, "BaseFeature", None)
-            if bf is not None:
-                unsupported.add(f"PartDesign::Body.BaseFeature({getattr(bf, 'TypeId', '')})")
-            return False
+    def _emit_single_transform(
+        t_obj: Any,
+        active_ids: list[str],
+        body_pl: App.Placement | None,
+        raw_name: str,
+    ) -> list[str] | None:
+        ttid = getattr(t_obj, "TypeId", "")
+        if not active_ids:
+            unsupported.add(f"{ttid}:missing_originals")
+            return None
+        if ttid == "PartDesign::PolarPattern":
+            count = int(getattr(t_obj, "Occurrences", 0))
+            angle_deg = _qty_mm(getattr(t_obj, "Angle", 360.0))
+            if count < 2 or angle_deg <= 1e-9:
+                unsupported.add("PartDesign::PolarPattern:invalid_params")
+                return None
+            ax_pt, ax_dir = _resolve_axis_world(getattr(t_obj, "Axis", None), None, body_pl)
+            if bool(getattr(t_obj, "Reversed", False)):
+                ax_dir = [_clean_zero(-c) for c in ax_dir]
+            fid = _sanitize_ir_id(raw_name, used_ids, prefix="cpat")
+            node: dict[str, Any] = {
+                "id": fid,
+                "type": "circular_pattern",
+                "count": count,
+                "angle_deg": _clean_zero(angle_deg),
+                "axis": {"point": ax_pt, "dir": ax_dir},
+            }
+            if len(active_ids) == 1:
+                node["feature"] = active_ids[0]
+            else:
+                node["features"] = list(active_ids)
+            nodes.append(node)
+            return [fid]
+        if ttid == "PartDesign::LinearPattern":
+            count = int(getattr(t_obj, "Occurrences", 0))
+            length_m = _qty_mm(getattr(t_obj, "Length", 0.0)) * 1e-3
+            spacing_m = length_m / max(count - 1, 1)
+            if count < 2 or spacing_m <= 1e-9:
+                unsupported.add("PartDesign::LinearPattern:invalid_params")
+                return None
+            _, dvec = _resolve_axis_world(getattr(t_obj, "Direction", None), None, body_pl)
+            if bool(getattr(t_obj, "Reversed", False)):
+                dvec = [_clean_zero(-c) for c in dvec]
+            fid = _sanitize_ir_id(raw_name, used_ids, prefix="lpat")
+            node = {
+                "id": fid,
+                "type": "linear_pattern",
+                "count": count,
+                "spacing": _clean_zero(spacing_m),
+                "direction": dvec,
+            }
+            if len(active_ids) == 1:
+                node["feature"] = active_ids[0]
+            else:
+                node["features"] = list(active_ids)
+            nodes.append(node)
+            return [fid]
+        if ttid == "PartDesign::Mirrored":
+            plane_spec = _resolve_mirror_plane_spec(getattr(t_obj, "MirrorPlane", None), body_pl)
+            fid = _sanitize_ir_id(raw_name, used_ids, prefix="mir")
+            nodes.append({
+                "id": fid,
+                "type": "mirror",
+                "features": list(active_ids),
+                "plane": plane_spec,
+            })
+            return list(active_ids) + [fid]
+        unsupported.add(ttid)
+        return None
 
+    def _export_partdesign_chain(
+        feats: list[Any],
+        *,
+        body_pl: App.Placement | None = None,
+        merge_first_boss: bool = True,
+    ) -> str | None:
+        mt_child_names: set[str] = {
+            tr.Name
+            for f in feats
+            if getattr(f, "TypeId", "") == "PartDesign::MultiTransform"
+            for tr in (getattr(f, "Transformations", []) or [])
+            if tr is not None and hasattr(tr, "Name")
+        }
+        last_fid: str | None = None
+        emitted_any_boss = False
         for feat in feats:
+            if feat.Name in id_map or feat.Name in mt_child_names:
+                if feat.Name in id_map:
+                    last_fid = id_map[feat.Name]
+                continue
             ftid = getattr(feat, "TypeId", "")
+            if ftid == "Sketcher::SketchObject" or _is_ignored_type(ftid):
+                continue
             if ftid not in _SUPPORTED_PARTDESIGN_TYPES:
                 unsupported.add(ftid)
                 continue
             if ftid in ("PartDesign::Pad", "PartDesign::Pocket"):
                 prof_ref = getattr(feat, "Profile", None)
                 sk = prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref
-                if sk is None or getattr(sk, "TypeId", "") != "Sketcher::SketchObject":
+                if sk is None or _extract_2d_profile_and_frame(sk) is None:
                     unsupported.add(f"{ftid}:non_sketch_profile")
                     continue
-                sid = _emit_sketch(sk, body_pl=body_pl)
-                if sid is None:
-                    continue
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="ext")
-                id_map[feat.Name] = fid
                 op = "boss" if ftid == "PartDesign::Pad" else "cut"
                 ftype = str(getattr(feat, "Type", "Length"))
-                midplane = bool(getattr(feat, "Midplane", False))
+                side_type = str(getattr(feat, "SideType", ""))
+                midplane = bool(getattr(feat, "Midplane", False)) or side_type == "Symmetric"
                 rev_flag = bool(getattr(feat, "Reversed", False))
                 if op == "cut":
                     rev_flag = not rev_flag
-                node: dict[str, Any] = {
-                    "id": fid,
-                    "type": "extrude",
-                    "sketch": sid,
-                    "operation": op,
-                    "reversed": rev_flag,
-                }
-                if op == "cut" and ftype == "ThroughAll":
-                    node["end"] = "through_all"
-                elif ftype == "Length" or ftype == "Dimension":
-                    if midplane:
-                        node["end"] = "mid_plane"
-                    else:
-                        node["end"] = "blind"
-                    node["depth"] = _clean_zero(_qty_mm(feat.Length) * 1e-3)
+
+                is_first_boss = (op == "boss" and not emitted_any_boss)
+                if ftype in ("TwoLengths", "?TwoLengths", "TwoDimensions") or side_type == "Two sides":
+                    l1_m = _qty_mm(getattr(feat, "Length", 0.0)) * 1e-3
+                    l2_m = _qty_mm(getattr(feat, "Length2", 0.0)) * 1e-3
+                    emitted_parts: list[str] = []
+                    for idx_p, (dm, rv) in enumerate(((l1_m, rev_flag), (l2_m, not rev_flag)), 1):
+                        if dm <= 1e-9:
+                            continue
+                        def _mk_two(sid: str, _dm: float = dm, _rv: bool = rv, _idx: int = idx_p) -> dict[str, Any]:
+                            fid = _sanitize_ir_id(f"{feat.Name}_{_idx}", used_ids, prefix="ext")
+                            en: dict[str, Any] = {
+                                "id": fid,
+                                "type": "extrude",
+                                "sketch": sid,
+                                "operation": op,
+                                "end": "blind",
+                                "depth": _clean_zero(_dm),
+                                "reversed": _rv,
+                            }
+                            if op == "boss" and is_first_boss and not emitted_parts and not merge_first_boss:
+                                en["merge_result"] = False
+                            elif op == "boss" and is_first_boss and not emitted_parts:
+                                en["merge_result"] = True
+                            return en
+                        eid = _emit_sketch_and_feature(sk, _mk_two)
+                        if eid:
+                            emitted_parts.append(eid)
+                    if not emitted_parts:
+                        unsupported.add(f"{ftid}:zero_two_lengths")
+                        continue
+                    id_map[feat.Name] = emitted_parts[-1]
+                    last_fid = emitted_parts[-1]
+                    if op == "boss":
+                        emitted_any_boss = True
+                    exported_objects.append(feat.Name)
+                    continue
+
+                if ftype == "ThroughAll":
+                    end_mode = "through_all"
+                    depth_m: float | None = None
+                elif ftype == "UpToFirst":
+                    end_mode = "up_to_next"
+                    depth_m = None
+                elif ftype == "UpToFace":
+                    end_mode = "up_to_surface"
+                    depth_m = None
+                    utf = getattr(feat, "UpToFace", None)
+                    if isinstance(utf, tuple) and len(utf) == 2 and utf[0] is not None and utf[1]:
+                        fsub = utf[1][0]
+                        if fsub.startswith("Face") and getattr(utf[0], "Shape", None) is not None:
+                            try:
+                                fi = int(fsub[4:]) - 1
+                                face = utf[0].Shape.Faces[fi]
+                                if "plane" in type(face.Surface).__name__.lower():
+                                    u0, u1, v0, v1 = face.ParameterRange
+                                    fpt = (body_pl or App.Placement()).multVec(face.valueAt(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
+                                    fn = (body_pl or App.Placement()).Rotation.multVec(face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
+                                    sk_pl = _obj_global_placement(sk)
+                                    sn = sk_pl.Rotation.multVec(App.Vector(0, 0, 1))
+                                    if abs(fn.dot(sn)) > 0.99:
+                                        signed_d = fpt.sub(sk_pl.Base).dot(sn)
+                                        if abs(signed_d) > 1e-6:
+                                            end_mode = "blind"
+                                            depth_m = abs(signed_d) * 1e-3
+                                            rev_flag = signed_d < 0.0
+                            except Exception:
+                                pass
+                elif ftype in ("Length", "Dimension"):
+                    depth_m = _qty_mm(feat.Length) * 1e-3
+                    if depth_m <= 1e-9:
+                        unsupported.add(f"{ftid}:non_positive_depth")
+                        continue
+                    end_mode = "mid_plane" if midplane else "blind"
                 else:
                     unsupported.add(f"{ftid}:{ftype}")
                     continue
-                if op == "boss" and len([n for n in nodes if n["type"] == "extrude"]) == 0:
-                    node["merge_result"] = True
-                nodes.append(node)
+
+                def _mk_ext(sid: str, _end: str = end_mode, _dm: float | None = depth_m, _rv: bool = rev_flag, _first: bool = is_first_boss) -> dict[str, Any]:
+                    fid = _sanitize_ir_id(feat.Name, used_ids, prefix="ext")
+                    node: dict[str, Any] = {
+                        "id": fid,
+                        "type": "extrude",
+                        "sketch": sid,
+                        "operation": op,
+                        "end": _end,
+                        "reversed": _rv,
+                    }
+                    if _dm is not None:
+                        node["depth"] = _clean_zero(_dm)
+                    if op == "boss" and _first:
+                        node["merge_result"] = merge_first_boss
+                    return node
+
+                eid = _emit_sketch_and_feature(sk, _mk_ext)
+                if eid is None:
+                    continue
+                id_map[feat.Name] = eid
+                last_fid = eid
+                if op == "boss":
+                    emitted_any_boss = True
                 exported_objects.append(feat.Name)
+
             elif ftid in ("PartDesign::Revolution", "PartDesign::Groove"):
                 prof_ref = getattr(feat, "Profile", None)
                 sk = prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref
-                if sk is None:
+                if sk is None or _extract_2d_profile_and_frame(sk) is None:
                     unsupported.add(f"{ftid}:missing_profile")
                     continue
-                sid = _emit_sketch(sk, body_pl=body_pl)
-                if sid is None:
-                    continue
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="rev")
-                id_map[feat.Name] = fid
                 angle_deg = _qty_mm(feat.Angle)
+                if angle_deg <= 1e-9:
+                    unsupported.add(f"{ftid}:non_positive_angle")
+                    continue
                 ax = _resolve_revolve_axis_local(feat, sk)
                 if bool(getattr(feat, "Reversed", False)) and angle_deg < 359.9:
                     ax = {"x1": ax["x2"], "y1": ax["y2"], "x2": ax["x1"], "y2": ax["y1"]}
-                nodes.append({
-                    "id": fid,
-                    "type": "revolve",
-                    "sketch": sid,
-                    "operation": "boss" if ftid == "PartDesign::Revolution" else "cut",
-                    "axis": ax,
-                    "angle": _clean_zero(math.radians(angle_deg)),
-                })
+                is_first_boss = (ftid == "PartDesign::Revolution" and not emitted_any_boss)
+
+                def _mk_rev(sid: str, _ax: dict[str, float] = ax, _ang: float = angle_deg, _first: bool = is_first_boss) -> dict[str, Any]:
+                    fid = _sanitize_ir_id(feat.Name, used_ids, prefix="rev")
+                    node: dict[str, Any] = {
+                        "id": fid,
+                        "type": "revolve",
+                        "sketch": sid,
+                        "operation": "boss" if ftid == "PartDesign::Revolution" else "cut",
+                        "axis": _ax,
+                        "angle": _clean_zero(math.radians(_ang)),
+                    }
+                    if _first:
+                        node["merge_result"] = merge_first_boss
+                    return node
+
+                rid = _emit_sketch_and_feature(sk, _mk_rev)
+                if rid is None:
+                    continue
+                id_map[feat.Name] = rid
+                last_fid = rid
+                if ftid == "PartDesign::Revolution":
+                    emitted_any_boss = True
                 exported_objects.append(feat.Name)
+
             elif ftid in ("PartDesign::Fillet", "PartDesign::Chamfer"):
                 base_ref = getattr(feat, "Base", None)
                 if not (isinstance(base_ref, tuple) and len(base_ref) == 2):
@@ -4059,148 +4675,131 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 if not anchors:
                     unsupported.add(f"{ftid}:no_edges")
                     continue
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="fil" if ftid.endswith("Fillet") else "chm")
-                id_map[feat.Name] = fid
                 if ftid == "PartDesign::Fillet":
+                    r_m = _qty_mm(feat.Radius) * 1e-3
+                    if r_m <= 1e-9:
+                        unsupported.add("PartDesign::Fillet:non_positive_radius")
+                        continue
+                    fid = _sanitize_ir_id(feat.Name, used_ids, prefix="fil")
+                    id_map[feat.Name] = fid
                     nodes.append({
                         "id": fid,
                         "type": "fillet",
-                        "radius": _clean_zero(_qty_mm(feat.Radius) * 1e-3),
+                        "radius": _clean_zero(r_m),
                         "edges": anchors,
                     })
                 else:
+                    d_m = _qty_mm(feat.Size) * 1e-3
+                    if d_m <= 1e-9:
+                        unsupported.add("PartDesign::Chamfer:non_positive_distance")
+                        continue
+                    fid = _sanitize_ir_id(feat.Name, used_ids, prefix="chm")
+                    id_map[feat.Name] = fid
                     cnode: dict[str, Any] = {
                         "id": fid,
                         "type": "chamfer",
-                        "distance": _clean_zero(_qty_mm(feat.Size) * 1e-3),
+                        "distance": _clean_zero(d_m),
                         "edges": anchors,
                     }
                     if str(getattr(feat, "ChamferType", "")) == "Two distances" and hasattr(feat, "Size2"):
-                        cnode["distance2"] = _clean_zero(_qty_mm(feat.Size2) * 1e-3)
+                        d2_m = _qty_mm(feat.Size2) * 1e-3
+                        if d2_m > 1e-9:
+                            cnode["distance2"] = _clean_zero(d2_m)
                     nodes.append(cnode)
+                last_fid = fid
                 exported_objects.append(feat.Name)
+
             elif ftid == "PartDesign::Hole":
                 prof_ref = getattr(feat, "Profile", None)
                 sk = prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref
                 if sk is None:
                     unsupported.add(f"{ftid}:missing_profile")
                     continue
+                diam_m = _qty_mm(feat.Diameter) * 1e-3
+                if diam_m <= 1e-9:
+                    unsupported.add("PartDesign::Hole:non_positive_diameter")
+                    continue
                 sk_pl = _obj_global_placement(sk)
                 pts: list[list[float]] = []
                 for g in getattr(sk, "Geometry", []) or []:
                     if type(g).__name__ == "Circle":
                         wp = sk_pl.multVec(g.Center)
-                        pts.append([
+                        cand = [
                             _clean_zero(float(wp.x) * 1e-3),
                             _clean_zero(float(wp.y) * 1e-3),
                             _clean_zero(float(wp.z) * 1e-3),
-                        ])
+                        ]
+                        if not any(math.sqrt(sum((cand[k] - p[k]) ** 2 for k in range(3))) <= 1e-6 for p in pts):
+                            pts.append(cand)
                 if not pts:
                     unsupported.add(f"{ftid}:no_hole_points")
                     continue
                 ax_w = sk_pl.Rotation.multVec(App.Vector(0.0, 0.0, -1.0 if not getattr(feat, "Reversed", False) else 1.0))
                 if ax_w.Length > 1e-12:
                     ax_w.normalize()
+                through = str(getattr(feat, "DepthType", "")) == "ThroughAll"
+                depth_m = _qty_mm(feat.Depth) * 1e-3 if not through else None
+                if not through and (depth_m is None or depth_m <= 1e-9):
+                    unsupported.add("PartDesign::Hole:non_positive_depth")
+                    continue
                 fid = _sanitize_ir_id(feat.Name, used_ids, prefix="hole")
                 id_map[feat.Name] = fid
-                through = str(getattr(feat, "DepthType", "")) == "ThroughAll"
                 hnode: dict[str, Any] = {
                     "id": fid,
                     "type": "hole",
-                    "diameter": _clean_zero(_qty_mm(feat.Diameter) * 1e-3),
+                    "diameter": _clean_zero(diam_m),
                     "points": pts,
                     "axis": [_clean_zero(float(ax_w.x)), _clean_zero(float(ax_w.y)), _clean_zero(float(ax_w.z))],
                     "through": through,
                 }
-                if not through:
-                    hnode["depth"] = _clean_zero(_qty_mm(feat.Depth) * 1e-3)
+                if depth_m is not None:
+                    hnode["depth"] = _clean_zero(depth_m)
                 nodes.append(hnode)
+                last_fid = fid
                 exported_objects.append(feat.Name)
-            elif ftid == "PartDesign::PolarPattern":
-                origs = list(getattr(feat, "Originals", []) or [])
-                if not origs or origs[0].Name not in id_map:
+
+            elif ftid in ("PartDesign::PolarPattern", "PartDesign::LinearPattern", "PartDesign::Mirrored"):
+                origs = [o for o in (getattr(feat, "Originals", []) or []) if o.Name in id_map]
+                if not origs:
                     unsupported.add(f"{ftid}:missing_original")
                     continue
-                ax_ref = getattr(feat, "Axis", None)
-                ax_dir = [0.0, 0.0, 1.0]
-                ax_pt = [0.0, 0.0, 0.0]
-                if isinstance(ax_ref, tuple) and ax_ref[0] is not None:
-                    aname = getattr(ax_ref[0], "Role", "") or getattr(ax_ref[0], "Name", "")
-                    if "X_Axis" in aname:
-                        ax_dir = [1.0, 0.0, 0.0]
-                    elif "Y_Axis" in aname:
-                        ax_dir = [0.0, 1.0, 0.0]
-                    elif "Z_Axis" in aname:
-                        ax_dir = [0.0, 0.0, 1.0]
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="cpat")
-                id_map[feat.Name] = fid
-                nodes.append({
-                    "id": fid,
-                    "type": "circular_pattern",
-                    "feature": id_map[origs[0].Name],
-                    "count": int(feat.Occurrences),
-                    "angle_deg": _clean_zero(_qty_mm(feat.Angle)),
-                    "axis": {"point": ax_pt, "dir": ax_dir},
-                })
-                exported_objects.append(feat.Name)
-            elif ftid == "PartDesign::LinearPattern":
-                origs = list(getattr(feat, "Originals", []) or [])
-                if not origs or origs[0].Name not in id_map:
-                    unsupported.add(f"{ftid}:missing_original")
+                out_ids = _emit_single_transform(feat, [id_map[o.Name] for o in origs], body_pl, feat.Name)
+                if not out_ids:
                     continue
-                count = int(feat.Occurrences)
-                length_m = _qty_mm(feat.Length) * 1e-3
-                spacing_m = length_m / max(count - 1, 1)
-                dir_ref = getattr(feat, "Direction", None)
-                dvec = [1.0, 0.0, 0.0]
-                if isinstance(dir_ref, tuple) and dir_ref[0] is not None:
-                    dname = getattr(dir_ref[0], "Role", "") or getattr(dir_ref[0], "Name", "")
-                    if "Y_Axis" in dname:
-                        dvec = [0.0, 1.0, 0.0]
-                    elif "Z_Axis" in dname:
-                        dvec = [0.0, 0.0, 1.0]
-                if bool(getattr(feat, "Reversed", False)):
-                    dvec = [-c for c in dvec]
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="lpat")
-                id_map[feat.Name] = fid
-                nodes.append({
-                    "id": fid,
-                    "type": "linear_pattern",
-                    "feature": id_map[origs[0].Name],
-                    "count": count,
-                    "spacing": _clean_zero(spacing_m),
-                    "direction": dvec,
-                })
+                id_map[feat.Name] = out_ids[-1]
+                last_fid = out_ids[-1]
                 exported_objects.append(feat.Name)
-            elif ftid == "PartDesign::Mirrored":
-                origs = list(getattr(feat, "Originals", []) or [])
-                f_ids = [id_map[o.Name] for o in origs if o.Name in id_map]
-                if not f_ids:
-                    unsupported.add(f"{ftid}:missing_originals")
+
+            elif ftid == "PartDesign::MultiTransform":
+                origs = [o for o in (getattr(feat, "Originals", []) or []) if o.Name in id_map]
+                if not origs:
+                    unsupported.add("PartDesign::MultiTransform:missing_originals")
                     continue
-                mp = getattr(feat, "MirrorPlane", None)
-                plane_spec: dict[str, Any] = {"datum": "right", "offset": 0.0}
-                if isinstance(mp, tuple) and mp[0] is not None:
-                    mname = getattr(mp[0], "Role", "") or getattr(mp[0], "Name", "")
-                    if "XY_Plane" in mname:
-                        plane_spec = {"datum": "front", "offset": 0.0}
-                    elif "XZ_Plane" in mname:
-                        plane_spec = {"datum": "top", "offset": 0.0}
-                    elif "YZ_Plane" in mname:
-                        plane_spec = {"datum": "right", "offset": 0.0}
-                fid = _sanitize_ir_id(feat.Name, used_ids, prefix="mir")
-                id_map[feat.Name] = fid
-                nodes.append({
-                    "id": fid,
-                    "type": "mirror",
-                    "features": f_ids,
-                    "plane": plane_spec,
-                })
-                exported_objects.append(feat.Name)
+                active_ids = [id_map[o.Name] for o in origs]
+                tlist = list(getattr(feat, "Transformations", []) or [])
+                if not tlist:
+                    unsupported.add("PartDesign::MultiTransform:empty_transformations")
+                    continue
+                ok_mt = True
+                for tidx, tr in enumerate(tlist, 1):
+                    nxt_ids = _emit_single_transform(tr, active_ids, body_pl, f"{feat.Name}_t{tidx}")
+                    if not nxt_ids:
+                        ok_mt = False
+                        break
+                    active_ids = nxt_ids
+                if ok_mt and active_ids:
+                    id_map[feat.Name] = active_ids[-1]
+                    last_fid = active_ids[-1]
+                    exported_objects.append(feat.Name)
+
             elif ftid == "PartDesign::Thickness":
                 base_ref = getattr(feat, "Base", None)
                 if not (isinstance(base_ref, tuple) and len(base_ref) == 2):
                     unsupported.add(f"{ftid}:invalid_base")
+                    continue
+                t_m = abs(_qty_mm(feat.Value)) * 1e-3
+                if t_m <= 1e-9:
+                    unsupported.add("PartDesign::Thickness:non_positive_thickness")
                     continue
                 anchors = _face_anchors_from_base(base_ref[0], list(base_ref[1] or []), body_pl=body_pl)
                 if not anchors:
@@ -4211,24 +4810,35 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 nodes.append({
                     "id": fid,
                     "type": "shell",
-                    "thickness": _clean_zero(_qty_mm(feat.Value) * 1e-3),
+                    "thickness": _clean_zero(t_m),
                     "remove_faces": anchors,
                 })
+                last_fid = fid
                 exported_objects.append(feat.Name)
+
             elif ftid == "PartDesign::AdditiveLoft":
                 prof_ref = getattr(feat, "Profile", None)
-                profs = [prof_ref] if prof_ref is not None else []
+                profs = [prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref] if prof_ref is not None else []
                 for sec in getattr(feat, "Sections", []) or []:
-                    profs.append(sec)
-                pids = [_emit_sketch(p, body_pl=body_pl) for p in profs if p is not None and getattr(p, "TypeId", "") == "Sketcher::SketchObject"]
-                pids = [p for p in pids if p]
-                if len(pids) < 2:
+                    profs.append(sec[0] if isinstance(sec, tuple) else sec)
+                built_sks = []
+                for p in profs:
+                    if p is not None:
+                        sk_n, sid = _build_profile_sketch_node(p, used_ids)
+                        if sk_n is not None and sid is not None:
+                            built_sks.append((sk_n, sid))
+                if len(built_sks) < 2:
                     unsupported.add(f"{ftid}:need_two_profiles")
                     continue
+                for sk_n, _ in built_sks:
+                    nodes.append(sk_n)
                 fid = _sanitize_ir_id(feat.Name, used_ids, prefix="loft")
                 id_map[feat.Name] = fid
-                nodes.append({"id": fid, "type": "loft", "profiles": pids})
+                nodes.append({"id": fid, "type": "loft", "profiles": [s for _, s in built_sks]})
+                last_fid = fid
+                emitted_any_boss = True
                 exported_objects.append(feat.Name)
+
             elif ftid == "PartDesign::AdditivePipe":
                 prof_ref = getattr(feat, "Profile", None)
                 sk = prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref
@@ -4237,30 +4847,114 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 if sk is None or sp is None:
                     unsupported.add(f"{ftid}:missing_profile_or_spine")
                     continue
-                sid = _emit_sketch(sk, body_pl=body_pl)
-                pid = _emit_sketch(sp, body_pl=body_pl)
-                if not sid or not pid:
+                sk_n, sid = _build_profile_sketch_node(sk, used_ids)
+                sp_n, pid = _build_profile_sketch_node(sp, used_ids, prefix="sp")
+                if sk_n is None or sp_n is None or not sid or not pid:
+                    unsupported.add(f"{ftid}:invalid_profile_or_spine")
                     continue
+                nodes.append(sp_n)
+                nodes.append(sk_n)
                 fid = _sanitize_ir_id(feat.Name, used_ids, prefix="swp")
                 id_map[feat.Name] = fid
                 nodes.append({"id": fid, "type": "sweep", "sketch": sid, "path": pid})
+                last_fid = fid
+                emitted_any_boss = True
                 exported_objects.append(feat.Name)
-        return True
+        return last_fid
+
+    def _export_partdesign_body(body: Any, *, merge_first_boss: bool = True) -> str | None:
+        if body.Name in id_map:
+            return id_map[body.Name]
+        body_pl = _obj_global_placement(body)
+        group = list(getattr(body, "Group", []) or [])
+        tip = getattr(body, "Tip", None)
+        feats: list[Any] = []
+        for m in group:
+            mtid = getattr(m, "TypeId", "")
+            if _is_ignored_type(mtid) or mtid == "Sketcher::SketchObject":
+                continue
+            feats.append(m)
+            if tip is not None and m.Name == tip.Name:
+                break
+        if not feats:
+            bf = getattr(body, "BaseFeature", None)
+            if bf is not None:
+                unsupported.add(f"PartDesign::Body.BaseFeature({getattr(bf, 'TypeId', '')})")
+            return None
+        last_fid = _export_partdesign_chain(feats, body_pl=body_pl, merge_first_boss=merge_first_boss)
+        if last_fid is not None:
+            id_map[body.Name] = last_fid
+        return last_fid
+
+    def _trace_legacy_partdesign_chain(root_feat: Any) -> list[Any]:
+        """DFS topological post-order over pre-0.17 top-level PartDesign::* dependencies."""
+        ordered: list[Any] = []
+        visited: set[str] = set()
+
+        def _visit(obj: Any) -> None:
+            if obj is None or obj.Name in visited:
+                return
+            visited.add(obj.Name)
+            tid = getattr(obj, "TypeId", "")
+            if _is_ignored_type(tid) or tid == "Sketcher::SketchObject":
+                return
+            deps: list[Any] = []
+            for attr in ("BaseFeature", "Base"):
+                v = getattr(obj, attr, None)
+                if isinstance(v, tuple) and v and v[0] is not None:
+                    deps.append(v[0])
+                elif hasattr(v, "Name"):
+                    deps.append(v)
+            prof_ref = getattr(obj, "Profile", None)
+            sk = prof_ref[0] if isinstance(prof_ref, tuple) else prof_ref
+            if sk is not None:
+                deps.extend(_sketch_support_objs(sk))
+            for attr in ("Originals", "Transformations"):
+                seq = getattr(obj, attr, None)
+                if isinstance(seq, list):
+                    for item in seq:
+                        if hasattr(item, "Name"):
+                            deps.append(item)
+            for dep in deps:
+                dtid = getattr(dep, "TypeId", "")
+                if dtid in _SUPPORTED_PARTDESIGN_TYPES and dtid != "Sketcher::SketchObject":
+                    _visit(dep)
+            ordered.append(obj)
+
+        _visit(root_feat)
+        return ordered
 
     def _export_part_obj(obj: Any, *, is_root: bool) -> str | None:
         if obj.Name in id_map:
             return id_map[obj.Name]
         tid = getattr(obj, "TypeId", "")
-        if tid == "Sketcher::SketchObject":
-            return _emit_sketch(obj)
+        if tid == "PartDesign::Body":
+            return _export_partdesign_body(obj, merge_first_boss=is_root)
+        if tid in _SUPPORTED_PARTDESIGN_TYPES and tid != "Sketcher::SketchObject":
+            chain = _trace_legacy_partdesign_chain(obj)
+            return _export_partdesign_chain(chain, body_pl=None, merge_first_boss=is_root)
+        if tid in _PROFILE_2D_TYPES:
+            sk_n, sid = _build_profile_sketch_node(obj, used_ids)
+            if sk_n is None or sid is None:
+                unsupported.add(f"empty_sketch:{obj.Name}")
+                return None
+            id_map[obj.Name] = sid
+            nodes.append(sk_n)
+            return sid
         if tid not in _SUPPORTED_PART_TYPES:
-            unsupported.add(tid)
+            if _is_dead_brep_obj(obj):
+                unsupported.add(f"dead_brep:{tid}")
+            else:
+                unsupported.add(tid)
             return None
         pl = _obj_global_placement(obj)
         if tid == "Part::Box":
             l_m = _clean_zero(_qty_mm(obj.Length) * 1e-3)
             w_m = _clean_zero(_qty_mm(obj.Width) * 1e-3)
             h_m = _clean_zero(_qty_mm(obj.Height) * 1e-3)
+            if l_m <= 1e-9 or w_m <= 1e-9 or h_m <= 1e-9:
+                unsupported.add("Part::Box:non_positive_dim")
+                return None
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="box")
             id_map[obj.Name] = fid
@@ -4289,6 +4983,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 return None
             r_m = _clean_zero(_qty_mm(obj.Radius) * 1e-3)
             h_m = _clean_zero(_qty_mm(obj.Height) * 1e-3)
+            if r_m <= 1e-9 or h_m <= 1e-9:
+                unsupported.add("Part::Cylinder:non_positive_dim")
+                return None
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cyl")
             id_map[obj.Name] = fid
@@ -4318,6 +5015,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             r1 = _clean_zero(_qty_mm(obj.Radius1) * 1e-3)
             r2 = _clean_zero(_qty_mm(obj.Radius2) * 1e-3)
             h_m = _clean_zero(_qty_mm(obj.Height) * 1e-3)
+            if h_m <= 1e-9 or (r1 <= 1e-9 and r2 <= 1e-9):
+                unsupported.add("Part::Cone:non_positive_dim")
+                return None
             xz_rot = pl.Rotation.multiply(App.Rotation(App.Vector(1, 0, 0), 90.0))
             xz_pl = App.Placement(pl.Base, xz_rot)
             pts = [(0.0, 0.0), (r1, 0.0), (r2, h_m), (0.0, h_m)]
@@ -4345,7 +5045,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         if tid == "Part::Sphere":
             r_m = _clean_zero(_qty_mm(obj.Radius) * 1e-3)
             a1, a2, a3 = _qty_mm(obj.Angle1), _qty_mm(obj.Angle2), _qty_mm(obj.Angle3)
-            if a1 > -89.9 or a2 < 89.9 or a3 < 359.9:
+            if r_m <= 1e-9 or a1 > -89.9 or a2 < 89.9 or a3 < 359.9:
                 unsupported.add("Part::Sphere:partial")
                 return None
             xz_rot = pl.Rotation.multiply(App.Rotation(App.Vector(1, 0, 0), 90.0))
@@ -4376,61 +5076,248 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             return fid
         if tid == "Part::Extrusion":
             base = getattr(obj, "Base", None)
-            if base is None or getattr(base, "TypeId", "") != "Sketcher::SketchObject":
+            extracted = _extract_2d_profile_and_frame(base)
+            if extracted is None:
                 unsupported.add(f"Part::Extrusion:{getattr(base, 'TypeId', 'none')}")
                 return None
-            sid = _emit_sketch(base)
-            if not sid:
-                return None
+            frame, _ = extracted
             len_fwd = _qty_mm(obj.LengthFwd)
             len_rev = _qty_mm(getattr(obj, "LengthRev", 0.0))
             is_sym = bool(getattr(obj, "Symmetric", False))
-            if len_rev > 1e-6 and not is_sym:
-                unsupported.add("Part::Extrusion:asymmetric_two_lengths")
-                return None
-            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="ext")
-            id_map[obj.Name] = fid
+            rev_flag = bool(getattr(obj, "Reversed", False))
+            dir_mode = str(getattr(obj, "DirMode", "Normal"))
+            if dir_mode == "Custom":
+                dv = getattr(obj, "Dir", App.Vector(0, 0, 1))
+                if dv.Length > 1e-9:
+                    dv_n = App.Vector(dv.x, dv.y, dv.z)
+                    dv_n.normalize()
+                    fx, fy = frame["xdir"], frame["ydir"]
+                    fn = _v_norm(_v_cross(fx, fy))
+                    dot_v = _v_dot((dv_n.x, dv_n.y, dv_n.z), fn)
+                    if abs(dot_v) < 0.999:
+                        unsupported.add("Part::Extrusion:oblique_dir")
+                        return None
+                    if dot_v < 0.0:
+                        rev_flag = not rev_flag
             solid_flag = bool(getattr(obj, "Solid", False))
-            if solid_flag:
-                en: dict[str, Any] = {
-                    "id": fid,
-                    "type": "extrude",
-                    "sketch": sid,
-                    "operation": "boss",
-                    "end": "mid_plane" if is_sym else "blind",
-                    "depth": _clean_zero(len_fwd * 1e-3),
-                    "merge_result": is_root,
+            # Handle symmetric / single-sided / asymmetric two-length extrusions
+            if is_sym and len_fwd > 1e-9:
+                def _mk_s(sid: str) -> dict[str, Any]:
+                    fid = _sanitize_ir_id(obj.Name, used_ids, prefix="ext")
+                    if solid_flag:
+                        return {
+                            "id": fid, "type": "extrude", "sketch": sid,
+                            "operation": "boss", "end": "mid_plane",
+                            "depth": _clean_zero(len_fwd * 1e-3),
+                            "reversed": rev_flag, "merge_result": is_root,
+                        }
+                    return {
+                        "id": fid, "type": "surface_extrude", "sketch": sid,
+                        "end": "mid_plane", "depth": _clean_zero(len_fwd * 1e-3),
+                        "reversed": rev_flag,
+                    }
+                eid = _emit_sketch_and_feature(base, _mk_s)
+                if not eid:
+                    return None
+                id_map[obj.Name] = eid
+                exported_objects.append(obj.Name)
+                return eid
+            if len_fwd > 1e-9 and len_rev > 1e-9 and abs(len_fwd - len_rev) <= 1e-6:
+                def _mk_m(sid: str) -> dict[str, Any]:
+                    fid = _sanitize_ir_id(obj.Name, used_ids, prefix="ext")
+                    if solid_flag:
+                        return {
+                            "id": fid, "type": "extrude", "sketch": sid,
+                            "operation": "boss", "end": "mid_plane",
+                            "depth": _clean_zero((len_fwd + len_rev) * 1e-3),
+                            "reversed": rev_flag, "merge_result": is_root,
+                        }
+                    return {
+                        "id": fid, "type": "surface_extrude", "sketch": sid,
+                        "end": "mid_plane", "depth": _clean_zero((len_fwd + len_rev) * 1e-3),
+                        "reversed": rev_flag,
+                    }
+                eid = _emit_sketch_and_feature(base, _mk_m)
+                if not eid:
+                    return None
+                id_map[obj.Name] = eid
+                exported_objects.append(obj.Name)
+                return eid
+            if len_fwd > 1e-9 and len_rev > 1e-9:
+                if not solid_flag:
+                    unsupported.add("Part::Extrusion:asymmetric_surface")
+                    return None
+                eids: list[str] = []
+                for idx_p, (dm, rv) in enumerate(((len_fwd * 1e-3, rev_flag), (len_rev * 1e-3, not rev_flag)), 1):
+                    def _mk_a(sid: str, _dm: float = dm, _rv: bool = rv, _idx: int = idx_p) -> dict[str, Any]:
+                        fid = _sanitize_ir_id(f"{obj.Name}_{_idx}", used_ids, prefix="ext")
+                        return {
+                            "id": fid, "type": "extrude", "sketch": sid,
+                            "operation": "boss", "end": "blind",
+                            "depth": _clean_zero(_dm), "reversed": _rv,
+                            "merge_result": False,
+                        }
+                    ep = _emit_sketch_and_feature(base, _mk_a)
+                    if ep:
+                        eids.append(ep)
+                if len(eids) != 2:
+                    return None
+                cid = _sanitize_ir_id(obj.Name, used_ids, prefix="cmb")
+                id_map[obj.Name] = cid
+                nodes.append({"id": cid, "type": "combine", "combine_type": "add", "main_body": eids[0], "tool_bodies": [eids[1]]})
+                exported_objects.append(obj.Name)
+                return cid
+            eff_len = len_fwd if len_fwd > 1e-9 else len_rev
+            if eff_len <= 1e-9:
+                unsupported.add("Part::Extrusion:non_positive_length")
+                return None
+            eff_rev = rev_flag if len_fwd > 1e-9 else (not rev_flag)
+
+            def _mk_single(sid: str) -> dict[str, Any]:
+                fid = _sanitize_ir_id(obj.Name, used_ids, prefix="ext")
+                if solid_flag:
+                    return {
+                        "id": fid, "type": "extrude", "sketch": sid,
+                        "operation": "boss", "end": "blind",
+                        "depth": _clean_zero(eff_len * 1e-3),
+                        "reversed": eff_rev, "merge_result": is_root,
+                    }
+                return {
+                    "id": fid, "type": "surface_extrude", "sketch": sid,
+                    "end": "blind", "depth": _clean_zero(eff_len * 1e-3),
+                    "reversed": eff_rev,
                 }
-            else:
-                en = {
-                    "id": fid,
-                    "type": "surface_extrude",
-                    "sketch": sid,
-                    "end": "mid_plane" if is_sym else "blind",
-                    "depth": _clean_zero(len_fwd * 1e-3),
-                }
-            nodes.append(en)
+            eid = _emit_sketch_and_feature(base, _mk_single)
+            if not eid:
+                return None
+            id_map[obj.Name] = eid
             exported_objects.append(obj.Name)
-            return fid
+            return eid
         if tid == "Part::Revolution":
             src = getattr(obj, "Source", None)
-            if src is None or getattr(src, "TypeId", "") != "Sketcher::SketchObject":
+            if _extract_2d_profile_and_frame(src) is None:
                 unsupported.add(f"Part::Revolution:{getattr(src, 'TypeId', 'none')}")
                 return None
-            sid = _emit_sketch(src)
-            if not sid:
+            ang_deg = _qty_mm(obj.Angle)
+            if ang_deg <= 1e-9:
+                unsupported.add("Part::Revolution:non_positive_angle")
                 return None
-            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="rev")
+            ax = _resolve_revolve_axis_local(obj, src)
+
+            def _mk_prev(sid: str) -> dict[str, Any]:
+                fid = _sanitize_ir_id(obj.Name, used_ids, prefix="rev")
+                return {
+                    "id": fid, "type": "revolve", "sketch": sid,
+                    "operation": "boss", "axis": ax,
+                    "angle": _clean_zero(math.radians(ang_deg)),
+                    "merge_result": is_root,
+                }
+            rid = _emit_sketch_and_feature(src, _mk_prev)
+            if not rid:
+                return None
+            id_map[obj.Name] = rid
+            exported_objects.append(obj.Name)
+            return rid
+        if tid == "Part::Sweep":
+            secs = list(getattr(obj, "Sections", []) or [])
+            sp_ref = getattr(obj, "Spine", None)
+            sp = sp_ref[0] if isinstance(sp_ref, tuple) else sp_ref
+            if not secs or sp is None:
+                unsupported.add("Part::Sweep:missing_sections_or_spine")
+                return None
+            sk_n, sid = _build_profile_sketch_node(secs[0], used_ids)
+            if getattr(sp, "TypeId", "") == "Part::Helix":
+                pitch_m = _clean_zero(_qty_mm(sp.Pitch) * 1e-3)
+                height_m = _clean_zero(_qty_mm(sp.Height) * 1e-3)
+                radius_m = _clean_zero(_qty_mm(sp.Radius) * 1e-3)
+                if pitch_m <= 1e-9 or height_m <= 1e-9 or radius_m <= 1e-9:
+                    unsupported.add("Part::Sweep:invalid_helix")
+                    return None
+                hid = _sanitize_ir_id(sp.Name, used_ids, prefix="hx")
+                sp_n: dict[str, Any] | None = {
+                    "id": hid,
+                    "type": "helix",
+                    "pitch": pitch_m,
+                    "height": height_m,
+                    "radius": radius_m,
+                    "left_handed": bool(getattr(sp, "LocalCoord", 0)),
+                }
+                pid: str | None = hid
+            else:
+                sp_n, pid = _build_profile_sketch_node(sp, used_ids, prefix="sp")
+            if sk_n is None or sp_n is None or not sid or not pid:
+                unsupported.add("Part::Sweep:invalid_section_or_spine")
+                return None
+            nodes.append(sp_n)
+            nodes.append(sk_n)
+            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="swp")
             id_map[obj.Name] = fid
+            solid_flag = bool(getattr(obj, "Solid", False))
             nodes.append({
                 "id": fid,
-                "type": "revolve",
+                "type": "sweep" if solid_flag else "surface_sweep",
                 "sketch": sid,
-                "operation": "boss",
-                "axis": _resolve_revolve_axis_local(obj, src),
-                "angle": _clean_zero(math.radians(_qty_mm(obj.Angle))),
-                "merge_result": is_root,
+                "path": pid,
+                **({"merge_result": is_root} if solid_flag else {}),
             })
+            exported_objects.append(obj.Name)
+            return fid
+        if tid == "Part::Loft":
+            if not bool(getattr(obj, "Solid", False)):
+                unsupported.add("Part::Loft:open_surface")
+                return None
+            secs = list(getattr(obj, "Sections", []) or [])
+            built_sks = []
+            for s in secs:
+                sk_n, sid = _build_profile_sketch_node(s, used_ids)
+                if sk_n is not None and sid is not None:
+                    built_sks.append((sk_n, sid))
+            if len(built_sks) < 2:
+                unsupported.add("Part::Loft:need_two_sections")
+                return None
+            for sk_n, _ in built_sks:
+                nodes.append(sk_n)
+            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="loft")
+            id_map[obj.Name] = fid
+            nodes.append({"id": fid, "type": "loft", "profiles": [s for _, s in built_sks], "merge_result": is_root})
+            exported_objects.append(obj.Name)
+            return fid
+        if tid == "Part::Thickness":
+            fref = getattr(obj, "Faces", None)
+            if not (isinstance(fref, tuple) and len(fref) == 2 and fref[0] is not None):
+                unsupported.add("Part::Thickness:invalid_faces")
+                return None
+            t_m = abs(_qty_mm(obj.Value)) * 1e-3
+            if t_m <= 1e-9:
+                unsupported.add("Part::Thickness:non_positive_thickness")
+                return None
+            b_id = _export_part_obj(fref[0], is_root=False)
+            if not b_id:
+                return None
+            anchors = _face_anchors_from_base(fref[0], list(fref[1] or []))
+            if not anchors:
+                unsupported.add("Part::Thickness:no_faces")
+                return None
+            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="shl")
+            id_map[obj.Name] = fid
+            nodes.append({"id": fid, "type": "shell", "thickness": _clean_zero(t_m), "remove_faces": anchors})
+            exported_objects.append(obj.Name)
+            return fid
+        if tid == "Part::Compound":
+            links = list(getattr(obj, "Links", []) or [])
+            if not links or all(_is_dead_brep_obj(lnk) for lnk in links):
+                unsupported.add("dead_brep:Part::Compound")
+                return None
+            l_ids = [_export_part_obj(lnk, is_root=(len(links) == 1 and is_root)) for lnk in links]
+            l_ids_ok = [x for x in l_ids if x]
+            if not l_ids_ok:
+                return None
+            if len(l_ids_ok) == 1:
+                id_map[obj.Name] = l_ids_ok[0]
+                return l_ids_ok[0]
+            fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cmb")
+            id_map[obj.Name] = fid
+            nodes.append({"id": fid, "type": "combine", "combine_type": "add", "main_body": l_ids_ok[0], "tool_bodies": l_ids_ok[1:]})
             exported_objects.append(obj.Name)
             return fid
         if tid in ("Part::Cut", "Part::Fuse", "Part::Common"):
@@ -4486,7 +5373,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             anchors = []
             r1s, r2s = [], []
             for eidx, r1, r2 in edge_specs:
-                if 1 <= int(eidx) <= len(base_obj.Shape.Edges):
+                if 1 <= int(eidx) <= len(base_obj.Shape.Edges) and float(r1) > 1e-6:
                     anchors.append(_edge_anchor_from_edge(base_obj.Shape.Edges[int(eidx) - 1], base_pl))
                     r1s.append(float(r1))
                     r2s.append(float(r2))
@@ -4509,22 +5396,22 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     })
             else:
                 cn: dict[str, Any] = {"id": fid, "type": "chamfer", "distance": _clean_zero(r1s[0] * 1e-3), "edges": anchors}
-                if abs(r2s[0] - r1s[0]) > 1e-6:
+                if abs(r2s[0] - r1s[0]) > 1e-6 and r2s[0] > 1e-6:
                     cn["distance2"] = _clean_zero(r2s[0] * 1e-3)
                 nodes.append(cn)
             exported_objects.append(obj.Name)
             return fid
         if tid == "Part::Face":
             srcs = list(getattr(obj, "Sources", []) or [])
-            if len(srcs) == 1 and getattr(srcs[0], "TypeId", "") == "Sketcher::SketchObject":
-                sid = _emit_sketch(srcs[0])
-                if not sid:
-                    return None
-                fid = _sanitize_ir_id(obj.Name, used_ids, prefix="sf")
-                id_map[obj.Name] = fid
-                nodes.append({"id": fid, "type": "surface_planar", "sketch": sid})
-                exported_objects.append(obj.Name)
-                return fid
+            if len(srcs) == 1:
+                sk_n, sid = _build_profile_sketch_node(srcs[0], used_ids)
+                if sk_n is not None and sid is not None:
+                    nodes.append(sk_n)
+                    fid = _sanitize_ir_id(obj.Name, used_ids, prefix="sf")
+                    id_map[obj.Name] = fid
+                    nodes.append({"id": fid, "type": "surface_planar", "sketch": sid})
+                    exported_objects.append(obj.Name)
+                    return fid
             unsupported.add("Part::Face:non_sketch")
             return None
         if tid == "Part::Offset":
@@ -4532,10 +5419,13 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if src is None:
                 unsupported.add("Part::Offset:no_source")
                 return None
+            val_mm = float(obj.Value)
+            if abs(val_mm) <= 1e-6:
+                unsupported.add("Part::Offset:zero_value")
+                return None
             s_id = _export_part_obj(src, is_root=False)
             if not s_id:
                 return None
-            val_mm = float(obj.Value)
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="off")
             id_map[obj.Name] = fid
             if bool(getattr(obj, "Fill", False)):
@@ -4585,21 +5475,41 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         unsupported.add(tid)
         return None
 
-    if bodies:
-        for b in bodies:
-            _export_partdesign_body(b)
-    else:
-        # Compute consumed inputs among top_geom so we export root features cleanly
-        consumed: set[str] = set()
-        for o in top_geom:
-            for dep in getattr(o, "OutList", []) or []:
-                if dep.Name != o.Name:
-                    consumed.add(dep.Name)
-        roots = [o for o in top_geom if o.Name not in consumed]
-        if not roots:
-            roots = top_geom
-        for r in roots:
-            _export_part_obj(r, is_root=(len(roots) == 1))
+    # Unified mixed-document root discovery (no bodies vs top_geom mutex!)
+    all_candidates: list[Any] = list(bodies) + [o for o in top_geom if getattr(o, "TypeId", "") not in _PROFILE_2D_TYPES]
+    consumed: set[str] = set()
+    for o in all_candidates:
+        for dep in getattr(o, "OutList", []) or []:
+            if dep.Name != o.Name:
+                consumed.add(dep.Name)
+                # Transitive consumption via Sketch.Support / AttachmentSupport
+                if getattr(dep, "TypeId", "") == "Sketcher::SketchObject":
+                    for sup in _sketch_support_objs(dep):
+                        if sup.Name != o.Name:
+                            consumed.add(sup.Name)
+        for attr in ("Base", "Tool", "BaseFeature", "Source"):
+            v = getattr(o, attr, None)
+            if isinstance(v, tuple) and v and v[0] is not None and v[0].Name != o.Name:
+                consumed.add(v[0].Name)
+            elif hasattr(v, "Name") and v.Name != o.Name:
+                consumed.add(v.Name)
+        for attr in ("Sources", "Shapes", "Links", "Originals", "Transformations"):
+            seq = getattr(o, attr, None)
+            if isinstance(seq, list):
+                for item in seq:
+                    if hasattr(item, "Name") and item.Name != o.Name:
+                        consumed.add(item.Name)
+
+    roots = [o for o in all_candidates if o.Name not in consumed]
+    if not roots:
+        roots = all_candidates
+    # Skip standalone dead B-Rep if parametric roots exist in a mixed document
+    has_non_dead_root = any(not _is_dead_brep_obj(r) for r in roots)
+    for r in roots:
+        if has_non_dead_root and _is_dead_brep_obj(r):
+            warnings.append(f"skipped_dead_brep_root:{r.Name}")
+            continue
+        _export_part_obj(r, is_root=(len(roots) == 1))
 
     if unsupported:
         return {
