@@ -71,6 +71,20 @@ jobs:
   windows-freecad:
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - freecad-version: "1.1.4"
+            profile-dir: "v1-1"
+            archive-url: "https://github.com/FreeCAD/FreeCAD/releases/download/1.1.4/FreeCAD_1.1.4-Windows-x86_64-py311.7z"
+            archive-sha256: "4828741fc91ee37fafcdb97a1abacb18b04ba451ac4372d9ff7a7349b36f4d6d"
+            test-targets: "tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py"
+          - freecad-version: "26.3"
+            profile-dir: "v26-3"
+            archive-url: "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Windows-x86_64.7z"
+            archive-sha256: "097f7bb05e43770583599ed9f079ae3a70649be23a776fa7c426cb33c3413a5a"
+            test-targets: "tests/test_headless.py tests/test_fem_properties.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py"
     steps:
       - uses: actions/checkout@v4
       - name: Checkout CrossCAD-IR v1.4.0 handoff packages
@@ -94,7 +108,7 @@ jobs:
         env:
           APPDATA: ${{ runner.temp }}\FreeCAD test profile
         run: |
-          $mod = "$env:APPDATA\FreeCAD\v1-1\Mod"
+          $mod = "$env:APPDATA\FreeCAD\${{ matrix.profile-dir }}\Mod"
           $addon = Join-Path $mod 'FreeCADMCP'
           $expected = (Get-FileHash -LiteralPath 'addon\FreeCADMCP\InitGui.py').Hash
           foreach ($action in 'install', 'update') {
@@ -104,21 +118,22 @@ jobs:
             if ((Get-FileHash -LiteralPath "$addon\InitGui.py").Hash -ne $expected) { throw "Failed to $action the addon" }
             if (-not (Test-Path -LiteralPath "$addon\rpc_server\rpc_server.py" -PathType Leaf)) { throw 'Missing RPC module' }
           }
-      - name: Download verified FreeCAD 1.1.4
+      - name: Download verified FreeCAD ${{ matrix.freecad-version }}
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'FreeCAD.7z'
-          Invoke-WebRequest 'https://github.com/FreeCAD/FreeCAD/releases/download/1.1.4/FreeCAD_1.1.4-Windows-x86_64-py311.7z' -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne '4828741fc91ee37fafcdb97a1abacb18b04ba451ac4372d9ff7a7349b36f4d6d') { throw 'FreeCAD archive checksum mismatch' }
+          Invoke-WebRequest '${{ matrix.archive-url }}' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne '${{ matrix.archive-sha256 }}') { throw 'FreeCAD archive checksum mismatch' }
           $install = Join-Path $env:RUNNER_TEMP 'FreeCAD'
           7z x $archive "-o$install" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'FreeCAD extraction failed' }
           $cmd = Get-ChildItem $install -Filter FreeCADCmd.exe -Recurse | Select-Object -First 1
           $ccx = Get-ChildItem $install -Filter ccx.exe -Recurse | Select-Object -First 1
-          if (-not $cmd -or -not $ccx) { throw 'FreeCADCmd or CalculiX missing' }
+          if (-not $cmd) { throw 'FreeCADCmd missing' }
+          if ('${{ matrix.freecad-version }}' -eq '1.1.4' -and -not $ccx) { throw 'CalculiX missing' }
           $argvJson = ConvertTo-Json -InputObject @($cmd.FullName) -Compress
           "FREECAD_TEST_COMMAND=$argvJson" >> $env:GITHUB_ENV
-          "FREECAD_TEST_CCX=$($ccx.FullName)" >> $env:GITHUB_ENV
+          if ($ccx) { "FREECAD_TEST_CCX=$($ccx.FullName)" >> $env:GITHUB_ENV }
           "FREECAD_USER_HOME=$env:RUNNER_TEMP/freecad-profile" >> $env:GITHUB_ENV
-      - name: Check Windows paths, stdin, native FEM, document transactions and CrossCAD-IR L3/L4 + parametric tools
-        run: uv run --locked pytest -q tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py
+      - name: Check Windows paths, stdin, native tests and CrossCAD-IR L3/L4 + parametric tools (FreeCAD ${{ matrix.freecad-version }})
+        run: uv run --locked pytest -q ${{ matrix.test-targets }}
