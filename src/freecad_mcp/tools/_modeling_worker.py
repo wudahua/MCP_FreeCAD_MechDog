@@ -205,6 +205,70 @@ def _shape_center_of_mass_mm(shape: Part.Shape) -> list[float] | None:
     return [wx, wy, wz]
 
 
+def _shape_inertia_com_kg_m2(
+    shape: Part.Shape, solids: list[Part.Shape], com_mm: list[float] | None
+) -> dict[str, Any]:
+    """Compute unit-density (1000 kg/m³) physics inertia tensor about COM for single or multi-solid shapes."""
+    if len(solids) == 1:
+        m = solids[0].MatrixOfInertia
+        return {
+            "Ixx": float(m.A11) * MM5_TO_KG_M2,
+            "Iyy": float(m.A22) * MM5_TO_KG_M2,
+            "Izz": float(m.A33) * MM5_TO_KG_M2,
+            "Ixy": float(m.A12) * MM5_TO_KG_M2,
+            "Ixz": float(m.A13) * MM5_TO_KG_M2,
+            "Iyz": float(m.A23) * MM5_TO_KG_M2,
+            "inertia_product_sign": "physics",
+        }
+    if len(solids) > 1 and com_mm is not None:
+        ixx = iyy = izz = ixy = ixz = iyz = 0.0
+        for s in solids:
+            vol_mm3 = float(s.Volume)
+            if vol_mm3 <= 0.0:
+                continue
+            mass = vol_mm3 * 1e-6  # 1000 kg/m³ * 1e-9 m³/mm³
+            sm = s.MatrixOfInertia
+            sc = s.CenterOfMass
+            rx = (float(sc.x) - com_mm[0]) * 1e-3
+            ry = (float(sc.y) - com_mm[1]) * 1e-3
+            rz = (float(sc.z) - com_mm[2]) * 1e-3
+            ixx += float(sm.A11) * MM5_TO_KG_M2 + mass * (ry * ry + rz * rz)
+            iyy += float(sm.A22) * MM5_TO_KG_M2 + mass * (rx * rx + rz * rz)
+            izz += float(sm.A33) * MM5_TO_KG_M2 + mass * (rx * rx + ry * ry)
+            ixy += float(sm.A12) * MM5_TO_KG_M2 - mass * (rx * ry)
+            ixz += float(sm.A13) * MM5_TO_KG_M2 - mass * (rx * rz)
+            iyz += float(sm.A23) * MM5_TO_KG_M2 - mass * (ry * rz)
+        return {
+            "Ixx": ixx,
+            "Iyy": iyy,
+            "Izz": izz,
+            "Ixy": ixy,
+            "Ixz": ixz,
+            "Iyz": iyz,
+            "inertia_product_sign": "physics",
+        }
+    if hasattr(shape, "MatrixOfInertia"):
+        m = shape.MatrixOfInertia
+        return {
+            "Ixx": float(m.A11) * MM5_TO_KG_M2,
+            "Iyy": float(m.A22) * MM5_TO_KG_M2,
+            "Izz": float(m.A33) * MM5_TO_KG_M2,
+            "Ixy": float(m.A12) * MM5_TO_KG_M2,
+            "Ixz": float(m.A13) * MM5_TO_KG_M2,
+            "Iyz": float(m.A23) * MM5_TO_KG_M2,
+            "inertia_product_sign": "physics",
+        }
+    return {
+        "Ixx": 0.0,
+        "Iyy": 0.0,
+        "Izz": 0.0,
+        "Ixy": 0.0,
+        "Ixz": 0.0,
+        "Iyz": 0.0,
+        "inertia_product_sign": "physics",
+    }
+
+
 def _diagnose_fillet_edges(shape: Part.Shape, edge_names: list[str], radius_mm: float) -> dict[str, Any]:
     """Estimate adjacent face span and G1 tangent chain length for fillet failure diagnostics."""
     adj_spans: list[float] = []
@@ -848,7 +912,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
     area_mm2 = float(solid.Area)
     com_list = _shape_center_of_mass_mm(shape)
     bb = shape.optimalBoundingBox()
-    m = solids[0].MatrixOfInertia if len(solids) == 1 else shape.MatrixOfInertia
+    inertia_com = _shape_inertia_com_kg_m2(shape, solids, com_list)
     face_census = _face_type_census(shape)
     tip_obj = getattr(body, "Tip", None)
     tip_name = tip_obj.Name if tip_obj is not None else None
@@ -892,15 +956,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
             "dy": float(bb.YLength),
             "dz": float(bb.ZLength),
         },
-        "inertia_com_kg_m2": {
-            "Ixx": float(m.A11) * MM5_TO_KG_M2,
-            "Iyy": float(m.A22) * MM5_TO_KG_M2,
-            "Izz": float(m.A33) * MM5_TO_KG_M2,
-            "Ixy": float(m.A12) * MM5_TO_KG_M2,
-            "Ixz": float(m.A13) * MM5_TO_KG_M2,
-            "Iyz": float(m.A23) * MM5_TO_KG_M2,
-            "inertia_product_sign": "physics",
-        },
+        "inertia_com_kg_m2": inertia_com,
         "topology": {
             "solids": len(solids),
             "faces": len(shape.Faces),

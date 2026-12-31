@@ -1358,8 +1358,12 @@ def _measure_open_sheet_si(
             _clean_zero((cz / total_face_area) * 1e-3),
         ]
     else:
-        com = shape.CenterOfMass
-        centroid_m = [_clean_zero(float(com.x) * 1e-3), _clean_zero(float(com.y) * 1e-3), _clean_zero(float(com.z) * 1e-3)]
+        if hasattr(shape, "CenterOfMass"):
+            com = shape.CenterOfMass
+            centroid_m = [_clean_zero(float(com.x) * 1e-3), _clean_zero(float(com.y) * 1e-3), _clean_zero(float(com.z) * 1e-3)]
+        else:
+            bc = bb.Center
+            centroid_m = [_clean_zero(float(bc.x) * 1e-3), _clean_zero(float(bc.y) * 1e-3), _clean_zero(float(bc.z) * 1e-3)]
 
     wn_len = math.sqrt(weighted_n[0] ** 2 + weighted_n[1] ** 2 + weighted_n[2] ** 2)
     if wn_len > 1e-15:
@@ -1464,28 +1468,74 @@ def _measure_open_sheet_si(
 
 
 def _measure_solid_si(shape: Part.Shape) -> dict[str, Any]:
-    solid = _solid_clean(shape)
-    vol_mm3 = float(solid.Volume)
-    area_mm2 = float(solid.Area)
-    com = solid.CenterOfMass
+    solids = [
+        s for s in (getattr(shape, "Solids", None) or [])
+        if not s.isNull() and float(s.Volume) > 0.0
+    ]
+    if len(solids) > 1:
+        parts = [_measure_solid_si(s) for s in solids]
+        combined = _combine_si(parts)
+        bb = shape.optimalBoundingBox()
+        return {
+            "volume_m3": _clean_zero(combined["volume_m3"]),
+            "surface_area_m2": _clean_zero(combined["surface_area_m2"]),
+            "center_of_mass_m": [_clean_zero(c) for c in combined["center_of_mass_m"]],
+            "tight_bbox_m": {
+                "min": [_clean_zero(float(bb.XMin) * 1e-3), _clean_zero(float(bb.YMin) * 1e-3), _clean_zero(float(bb.ZMin) * 1e-3)],
+                "max": [_clean_zero(float(bb.XMax) * 1e-3), _clean_zero(float(bb.YMax) * 1e-3), _clean_zero(float(bb.ZMax) * 1e-3)],
+            },
+            "bbox_is_conservative": False,
+            "inertia_com_kg_m2": {
+                k: (_clean_zero(v) if isinstance(v, float) else v)
+                for k, v in combined["inertia_com_kg_m2"].items()
+            },
+        }
+    if len(solids) == 1:
+        solid = solids[0]
+        vol_mm3 = float(solid.Volume)
+        area_mm2 = float(solid.Area)
+        com = solid.CenterOfMass
+        bb = shape.optimalBoundingBox()
+        m = solid.MatrixOfInertia
+        return {
+            "volume_m3": _clean_zero(vol_mm3 * 1e-9),
+            "surface_area_m2": _clean_zero(area_mm2 * 1e-6),
+            "center_of_mass_m": [_clean_zero(float(com.x) * 1e-3), _clean_zero(float(com.y) * 1e-3), _clean_zero(float(com.z) * 1e-3)],
+            "tight_bbox_m": {
+                "min": [_clean_zero(float(bb.XMin) * 1e-3), _clean_zero(float(bb.YMin) * 1e-3), _clean_zero(float(bb.ZMin) * 1e-3)],
+                "max": [_clean_zero(float(bb.XMax) * 1e-3), _clean_zero(float(bb.YMax) * 1e-3), _clean_zero(float(bb.ZMax) * 1e-3)],
+            },
+            "bbox_is_conservative": False,
+            "inertia_com_kg_m2": {
+                "Ixx": _clean_zero(float(m.A11) * MM5_TO_KG_M2),
+                "Iyy": _clean_zero(float(m.A22) * MM5_TO_KG_M2),
+                "Izz": _clean_zero(float(m.A33) * MM5_TO_KG_M2),
+                "Ixy": _clean_zero(float(m.A12) * MM5_TO_KG_M2),
+                "Ixz": _clean_zero(float(m.A13) * MM5_TO_KG_M2),
+                "Iyz": _clean_zero(float(m.A23) * MM5_TO_KG_M2),
+                "inertia_product_sign": "physics",
+            },
+        }
+    if getattr(shape, "Faces", None):
+        return _measure_open_sheet_si(shape)
     bb = shape.optimalBoundingBox()
-    m = solid.MatrixOfInertia
+    bc = bb.Center
     return {
-        "volume_m3": vol_mm3 * 1e-9,
-        "surface_area_m2": area_mm2 * 1e-6,
-        "center_of_mass_m": [float(com.x) * 1e-3, float(com.y) * 1e-3, float(com.z) * 1e-3],
+        "volume_m3": 0.0,
+        "surface_area_m2": 0.0,
+        "center_of_mass_m": [_clean_zero(float(bc.x) * 1e-3), _clean_zero(float(bc.y) * 1e-3), _clean_zero(float(bc.z) * 1e-3)],
         "tight_bbox_m": {
-            "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
-            "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
+            "min": [_clean_zero(float(bb.XMin) * 1e-3), _clean_zero(float(bb.YMin) * 1e-3), _clean_zero(float(bb.ZMin) * 1e-3)],
+            "max": [_clean_zero(float(bb.XMax) * 1e-3), _clean_zero(float(bb.YMax) * 1e-3), _clean_zero(float(bb.ZMax) * 1e-3)],
         },
         "bbox_is_conservative": False,
         "inertia_com_kg_m2": {
-            "Ixx": float(m.A11) * MM5_TO_KG_M2,
-            "Iyy": float(m.A22) * MM5_TO_KG_M2,
-            "Izz": float(m.A33) * MM5_TO_KG_M2,
-            "Ixy": float(m.A12) * MM5_TO_KG_M2,
-            "Ixz": float(m.A13) * MM5_TO_KG_M2,
-            "Iyz": float(m.A23) * MM5_TO_KG_M2,
+            "Ixx": 0.0,
+            "Iyy": 0.0,
+            "Izz": 0.0,
+            "Ixy": 0.0,
+            "Ixz": 0.0,
+            "Iyz": 0.0,
             "inertia_product_sign": "physics",
         },
     }

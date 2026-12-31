@@ -496,3 +496,91 @@ def test_phase65_open_sheet_pilot_l3_and_l4(tmp_path: Path) -> None:
     )
     assert e_s03["ok"] and e_s03["saved_reloaded"] and e_s03["previous_file_preserved"], e_s03
     assert math.isclose(e_s03["baseline"]["surface_area_m2"], 0.0012, rel_tol=1e-6)
+
+
+def test_multisolid_disjoint_compound_reload_and_baseline_metrics(tmp_path: Path) -> None:
+    """v0.4.2 (Issue #119): multi-solid disjoint Part.Compound must aggregate COM & inertia safely."""
+    from freecad_mcp.crosscad.baseline import compare_against_baseline
+
+    graph = {
+        "schema_version": "crosscad-ir/1.4",
+        "profile_version": "1.4.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {
+                "id": "sk_left",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [{"kind": "rectangle", "cx": -0.025, "cy": 0.0, "width": 0.02, "height": 0.01}],
+            },
+            {
+                "id": "pad_left",
+                "type": "extrude",
+                "sketch": "sk_left",
+                "operation": "boss",
+                "end": "blind",
+                "depth": 0.01,
+                "merge_result": True,
+            },
+            {
+                "id": "sk_right",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [{"kind": "rectangle", "cx": 0.025, "cy": 0.0, "width": 0.02, "height": 0.01}],
+            },
+            {
+                "id": "pad_right",
+                "type": "extrude",
+                "sketch": "sk_right",
+                "operation": "boss",
+                "end": "blind",
+                "depth": 0.01,
+                "merge_result": True,
+            },
+        ],
+    }
+    fc_path = tmp_path / "disjoint_islands.FCStd"
+    res = compile_ir_graph(graph, fc_path, freecadcmd=COMMAND)
+    assert res["ok"], res
+    assert res["verify_mode"] == "final_reload"
+    assert res["output_kind"] == "solid"
+    assert res["local_features"]["body_count"] == 2
+
+    a, b, c = 0.02, 0.01, 0.01
+    m_each = a * b * c * 1000.0
+    d = 0.025
+    ixx = 2.0 * m_each * (b * b + c * c) / 12.0
+    iyy = 2.0 * (m_each * (a * a + c * c) / 12.0 + m_each * d * d)
+    izz = 2.0 * (m_each * (a * a + b * b) / 12.0 + m_each * d * d)
+    expected = {
+        "units": "meters",
+        "density_kg_m3": 1000.0,
+        "volume_m3": 2.0 * a * b * c,
+        "surface_area_m2": 2.0 * 2.0 * (a * b + a * c + b * c),
+        "center_of_mass_m": [0.0, 0.0, 0.005],
+        "tight_bbox_m": {"min": [-0.035, -0.005, 0.0], "max": [0.035, 0.005, 0.01]},
+        "bbox_is_conservative": False,
+        "inertia_com_kg_m2": {
+            "Ixx": ixx,
+            "Iyy": iyy,
+            "Izz": izz,
+            "Ixy": 0.0,
+            "Ixz": 0.0,
+            "Iyz": 0.0,
+            "inertia_product_sign": "physics",
+        },
+    }
+    cmp_res = compare_against_baseline(expected, res["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", (cmp_res, res["baseline"])
+
+    # Also verify measure_body (_modeling_worker.py) aggregates multi-solid Part.Compound safely
+    m_res = measure_body(fc_path, body="Body", freecadcmd=COMMAND)
+    assert m_res["ok"], m_res
+    assert m_res["metrics"]["topology"]["solids"] == 2
+    assert math.isclose(m_res["metrics"]["volume_mm3"], 4000.0, rel_tol=1e-6)
+    assert math.isclose(m_res["metrics"]["center_of_mass_mm"][0], 0.0, abs_tol=1e-6)
+    assert math.isclose(m_res["metrics"]["center_of_mass_mm"][2], 5.0, abs_tol=1e-6)
+    assert math.isclose(m_res["metrics"]["inertia_com_kg_m2"]["Izz"], izz, rel_tol=1e-6)
