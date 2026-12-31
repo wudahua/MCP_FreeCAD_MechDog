@@ -45,6 +45,19 @@ def export_fcstd_to_ir(
                 "output": run.get("output", ""),
             }
         data = json.loads(res_path.read_text(encoding="utf-8"))
+    if not data.get("ok", True) or "ir" not in data:
+        return {
+            "ok": False,
+            "fcstd_path": str(src),
+            "code": data.get("code", "EXPORT_FAILED"),
+            "parametric_mode": data.get("parametric_mode"),
+            "error": data.get("error", "Failed to export FCStd to CrossCAD-IR"),
+            "object_types": data.get("object_types", {}),
+            "unsupported_types": data.get("unsupported_types", []),
+            "shape_summary": data.get("shape_summary"),
+            "freecad_version": data.get("freecad_version"),
+            "occt_version": data.get("occt_version"),
+        }
     graph = data["ir"]
     rep = cx.validate(graph)
     valid_ok = len(rep.errors) == 0
