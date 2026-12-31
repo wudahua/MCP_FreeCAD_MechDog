@@ -256,13 +256,30 @@ def _face_from_wires(wires: list[Part.Wire]) -> Part.Face:
         raise ValueError("Cannot create face from empty wire list")
     if len(wires) == 1:
         return Part.Face(wires[0])
-    # Sort descending by enclosed area (outer boundary first)
+    # Sort descending by enclosed area and subtract inner wires via boolean cut
+    # so concentric rings work regardless of inner wire winding orientation.
     ranked = sorted(wires, key=lambda w: abs(Part.Face(w).Area), reverse=True)
-    outer = Part.Face(ranked[0])
-    holes = ranked[1:]
-    if not holes:
-        return outer
-    return Part.Face([ranked[0], *holes])
+    face = Part.Face(ranked[0])
+    for hw in ranked[1:]:
+        cut = face.cut(Part.Face(hw))
+        if cut.Faces:
+            face = cut.Faces[0] if len(cut.Faces) == 1 else cut
+    return face
+
+
+def _ordered_path_wire(wires: list[Part.Wire]) -> Part.Wire:
+    if not wires:
+        raise ValueError("Empty path wire list")
+    edges: list[Part.Edge] = []
+    for w in wires:
+        edges.extend(list(w.Edges))
+    if len(edges) <= 1:
+        return wires[0]
+    groups = Part.sortEdges(edges)
+    if not groups:
+        return wires[0]
+    best = max(groups, key=len)
+    return Part.Wire(best)
 
 
 def _shape_span(shape: Part.Shape | None) -> float:
@@ -645,7 +662,12 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             p2 = _local_to_world_mm(float(axis_spec["x2"]), float(axis_spec["y2"]), origin_mm, xdir, ydir)
             axis_dir = p2.sub(p1)
             axis_dir.normalize()
-            angle_deg = math.degrees(float(node.get("angle", 2.0 * math.pi)))
+            if "angle_deg" in node and node["angle_deg"] is not None:
+                angle_deg = float(node["angle_deg"])
+            else:
+                angle_deg = math.degrees(float(node.get("angle", 2.0 * math.pi)))
+            if 359.999 <= abs(angle_deg) <= 360.001:
+                angle_deg = math.copysign(360.0, angle_deg)
             tool = _solid_clean(face.revolve(p1, axis_dir, angle_deg))
             op = str(node.get("operation", "boss"))
             feature_tools[nid] = (op, [tool])
@@ -754,8 +776,161 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             path_id = str(node["path"])
             prof_wires, _ = sketches[sk_id]
             path_wires, _ = sketches[path_id]
-            shell = path_wires[0].makePipeShell(prof_wires, False, True)
+            path_wire = _ordered_path_wire(path_wires)
+            shell = path_wire.makePipeShell(prof_wires, False, True)
             surfaces[nid] = (shell, (0.0, 0.0, 1.0))
+
+        elif ntype == "surface_offset":
+            sf_id = str(node["surface"])
+            surf, surf_norm = surfaces[sf_id]
+            dist_mm = float(node["distance"]) * M_TO_MM
+            off = surf.makeOffsetShape(dist_mm, 1e-4, fill=False)
+            surfaces[nid] = (off, surf_norm)
+
+        elif ntype == "helix":
+            pitch_mm = float(node["pitch"]) * M_TO_MM
+            radius_mm = (
+                float(node["radius"]) * M_TO_MM
+                if "radius" in node and node["radius"] is not None
+                else float(node["diameter"]) * 0.5 * M_TO_MM
+            )
+            if "height" in node and node["height"] is not None:
+                height_mm = float(node["height"]) * M_TO_MM
+            else:
+                height_mm = float(node.get("turns", 1.0)) * pitch_mm
+            left_handed = bool(node.get("left_handed", False))
+            wire = Part.makeHelix(pitch_mm, height_mm, radius_mm, 0.0, left_handed)
+            start_deg = (
+                float(node["start_angle_deg"])
+                if "start_angle_deg" in node and node["start_angle_deg"] is not None
+                else math.degrees(float(node.get("start_angle", 0.0) or 0.0))
+            )
+            orig_raw = node.get("origin") or (node.get("frame") or {}).get("origin") or [0.0, 0.0, 0.0]
+            orig_mm = App.Vector(
+                float(orig_raw[0]) * M_TO_MM,
+                float(orig_raw[1]) * M_TO_MM,
+                float(orig_raw[2]) * M_TO_MM,
+            )
+            rot = App.Rotation(App.Vector(0, 0, 1), start_deg) if abs(start_deg) > 1e-9 else App.Rotation()
+            ax_raw = node.get("axis")
+            if isinstance(ax_raw, list) and len(ax_raw) == 3:
+                ax_vec = App.Vector(float(ax_raw[0]), float(ax_raw[1]), float(ax_raw[2]))
+                if ax_vec.Length > 1e-9:
+                    ax_vec.normalize()
+                    rot = App.Rotation(App.Vector(0, 0, 1), ax_vec).multiply(rot)
+            if orig_mm.Length > 1e-9 or abs(rot.Angle) > 1e-9:
+                wire = wire.copy()
+                wire.Placement = App.Placement(orig_mm, rot)
+            h_frame = (
+                (orig_mm.x, orig_mm.y, orig_mm.z),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            sketches[nid] = ([wire], h_frame)
+
+        elif ntype == "sweep":
+            sk_id = str(node["sketch"])
+            path_id = str(node["path"])
+            prof_wires, _ = sketches[sk_id]
+            path_wires, _ = sketches[path_id]
+            path_wire = _ordered_path_wire(path_wires)
+            frenet = bool(node.get("frenet", True))
+            if len(prof_wires) == 1:
+                tool = _solid_clean(path_wire.makePipeShell([prof_wires[0]], True, frenet))
+            else:
+                ranked = sorted(prof_wires, key=lambda w: abs(Part.Face(w).Area), reverse=True)
+                tool = _solid_clean(path_wire.makePipeShell([ranked[0]], True, frenet))
+                for inner_w in ranked[1:]:
+                    inner_s = _solid_clean(path_wire.makePipeShell([inner_w], True, frenet))
+                    tool = _solid_clean(tool.cut(inner_s))
+            op = str(node.get("operation", "boss"))
+            feature_tools[nid] = (op, [tool])
+            if op == "boss":
+                bodies[nid] = tool
+                if active_solid is None or bool(node.get("merge_result", True)) is False:
+                    if active_solid is None:
+                        active_solid = tool
+                else:
+                    active_solid = _solid_clean(active_solid.fuse(tool))
+            else:
+                if active_solid is None:
+                    raise ValueError(f"sweep cut {nid!r} has no active solid")
+                active_solid = _solid_clean(active_solid.cut(tool))
+                bodies[nid] = active_solid
+
+        elif ntype == "mirror":
+            if active_solid is None:
+                raise ValueError(f"mirror {nid!r} has no active solid")
+            plane_spec = node.get("plane") or {}
+            if isinstance(plane_spec.get("normal"), list) and len(plane_spec["normal"]) == 3:
+                nd = _v_norm(tuple(float(c) for c in plane_spec["normal"]))
+                raw_o = plane_spec.get("origin") or [0.0, 0.0, 0.0]
+                origin_v = App.Vector(
+                    float(raw_o[0]) * M_TO_MM,
+                    float(raw_o[1]) * M_TO_MM,
+                    float(raw_o[2]) * M_TO_MM,
+                )
+            else:
+                dname = str(plane_spec.get("datum", "front"))
+                offset_mm = float(plane_spec.get("offset", 0.0) or 0.0) * M_TO_MM
+                nd = DATUM_NORMALS.get(dname, (0.0, 0.0, 1.0))
+                origin_v = _to_vec(_v_scale(nd, offset_mm))
+            normal_v = _to_vec(nd)
+            feat_ids = [str(f) for f in (node.get("features") or [])]
+            if not feat_ids and node.get("feature"):
+                feat_ids = [str(node["feature"])]
+            mirrored_tools: list[Part.Shape] = []
+            last_op = "boss"
+            for fid in feat_ids:
+                if fid not in feature_tools:
+                    raise ValueError(f"mirror {nid!r} references unknown feature {fid!r}")
+                f_op, seed_tools = feature_tools[fid]
+                last_op = f_op
+                for st in seed_tools:
+                    inst = _solid_clean(st.mirror(origin_v, normal_v))
+                    mirrored_tools.append(inst)
+                    if f_op == "cut":
+                        active_solid = _solid_clean(active_solid.cut(inst))
+                    else:
+                        active_solid = _solid_clean(active_solid.fuse(inst))
+            feature_tools[nid] = (last_op, mirrored_tools)
+            bodies[nid] = active_solid
+
+        elif ntype == "linear_pattern":
+            if active_solid is None:
+                raise ValueError(f"linear_pattern {nid!r} has no active solid")
+            feat_ids = [str(f) for f in (node.get("features") or [])]
+            if not feat_ids and node.get("feature"):
+                feat_ids = [str(node["feature"])]
+            raw_dir = node.get("direction") or [1.0, 0.0, 0.0]
+            if isinstance(raw_dir, str):
+                dir_map = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+                d_vec = dir_map.get(raw_dir.lower(), (1.0, 0.0, 0.0))
+            else:
+                d_vec = _v_norm(tuple(float(c) for c in raw_dir))
+            spacing_mm = float(node["spacing"]) * M_TO_MM
+            count = int(node["count"])
+            combined_tools: list[Part.Shape] = []
+            last_op = "boss"
+            for fid in feat_ids:
+                if fid not in feature_tools:
+                    raise ValueError(f"linear_pattern {nid!r} references unknown feature {fid!r}")
+                f_op, seed_tools = feature_tools[fid]
+                last_op = f_op
+                combined_tools.extend(seed_tools)
+                for k in range(1, count):
+                    offset_v = _to_vec(_v_scale(d_vec, k * spacing_mm))
+                    for st in seed_tools:
+                        inst = st.copy()
+                        inst.translate(offset_v)
+                        combined_tools.append(inst)
+                        if f_op == "cut":
+                            active_solid = _solid_clean(active_solid.cut(inst))
+                        else:
+                            active_solid = _solid_clean(active_solid.fuse(inst))
+            feature_tools[nid] = (last_op, combined_tools)
+            bodies[nid] = active_solid
 
         elif ntype == "trim_surface":
             from BOPTools import SplitAPI

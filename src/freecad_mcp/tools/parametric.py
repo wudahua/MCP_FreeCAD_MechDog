@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..crosscad.compiler import _resolve_freecadcmd
-from ..headless import run_headless
+from ..headless import classify_kernel_crash, run_headless
 
 _WORKER_PATH = Path(__file__).resolve().with_name("_modeling_worker.py")
 
@@ -22,10 +22,14 @@ SUPPORTED_OPS: frozenset[str] = frozenset({
     "pad",
     "pocket",
     "revolve",
+    "groove",
     "hole",
     "fillet",
     "chamfer",
     "pipe",
+    "sweep",
+    "helix",
+    "mirror",
     "thickness",
     "polar_pattern",
     "linear_pattern",
@@ -56,13 +60,14 @@ def validate_steps(steps: list[dict[str, Any]]) -> list[str]:
             if op == "pad":
                 if not step.get("sketch"):
                     raise ValueError("missing sketch")
-                _pos(step.get("length_mm"), "length_mm")
+                if str(step.get("mode", "length")).lower() != "up_to_next":
+                    _pos(step.get("length_mm"), "length_mm")
             elif op == "pocket":
                 if not step.get("sketch"):
                     raise ValueError("missing sketch")
-                if str(step.get("mode", "length")).lower() != "through_all":
+                if str(step.get("mode", "length")).lower() not in ("through_all", "up_to_next"):
                     _pos(step.get("length_mm"), "length_mm")
-            elif op == "revolve":
+            elif op in ("revolve", "groove"):
                 if not step.get("sketch"):
                     raise ValueError("missing sketch")
                 _pos(step.get("angle_deg", 360.0), "angle_deg")
@@ -83,13 +88,27 @@ def validate_steps(steps: list[dict[str, Any]]) -> list[str]:
             elif op == "pipe":
                 if not step.get("profile_sketch") or not step.get("spine_sketch"):
                     raise ValueError("pipe requires profile_sketch and spine_sketch")
+            elif op == "sweep":
+                if not step.get("profile_sketch") or not (step.get("spine") or step.get("spine_sketch")):
+                    raise ValueError("sweep requires profile_sketch and spine")
+            elif op == "helix":
+                _pos(step.get("pitch_mm"), "pitch_mm")
+                _pos(step.get("height_mm"), "height_mm")
+                _pos(step.get("radius_mm"), "radius_mm")
+            elif op == "mirror":
+                if str(step.get("mode", "body")).lower() != "solid" and not step.get("features"):
+                    raise ValueError("mirror mode='body' requires features list")
             elif op == "thickness":
                 if not step.get("remove_face_near_mm"):
                     raise ValueError("missing remove_face_near_mm")
                 _pos(step.get("thickness_mm"), "thickness_mm")
             elif op == "create_sketch":
-                if not step.get("primitives"):
+                prims = step.get("primitives")
+                if not prims:
                     raise ValueError("create_sketch requires non-empty primitives")
+                for pidx, prim in enumerate(prims):
+                    if not isinstance(prim, dict) or not (prim.get("kind") or prim.get("type")):
+                        raise ValueError(f"primitives[{pidx}] missing 'kind' (or 'type')")
             elif op in ("export_step", "export_stl"):
                 if not step.get("output_path"):
                     raise ValueError(f"{op} requires output_path")
@@ -112,12 +131,17 @@ def _run_worker(job: dict[str, Any], *, freecadcmd: list[str] | None = None, tim
         )
         run = run_headless(snippet, timeout, cmd)
         if not run.get("success") or not res_path.is_file():
-            return {
+            err_payload: dict[str, Any] = {
                 "ok": False,
                 "native_called": True,
                 "error": run.get("error") or "modeling worker did not produce result JSON",
                 "output": run.get("output", ""),
+                "returncode": run.get("returncode"),
             }
+            crash = classify_kernel_crash(run.get("returncode"), run.get("output", ""))
+            if crash is not None:
+                err_payload.update(crash)
+            return err_payload
         data = json.loads(res_path.read_text(encoding="utf-8"))
         data["native_called"] = True
         return data
@@ -192,8 +216,9 @@ def create_sketch(
 def pad(
     fcstd_path: Path,
     sketch: str,
-    length_mm: float,
+    length_mm: float | None = None,
     *,
+    mode: str = "length",
     name: str = "Pad",
     body: str | None = None,
     symmetric: bool = False,
@@ -202,7 +227,7 @@ def pad(
 ) -> dict[str, Any]:
     return build_parametric_part(
         fcstd_path,
-        [{"op": "pad", "name": name, "body": body, "sketch": sketch, "length_mm": length_mm, "symmetric": symmetric, "reversed": reversed}],
+        [{"op": "pad", "name": name, "body": body, "sketch": sketch, "mode": mode, "length_mm": length_mm, "symmetric": symmetric, "reversed": reversed}],
         body=body,
         **kwargs,
     )
@@ -234,6 +259,7 @@ def revolve(
     *,
     axis: str = "V",
     angle_deg: float = 360.0,
+    cut: bool = False,
     name: str = "Revolution",
     body: str | None = None,
     reversed: bool = False,
@@ -241,7 +267,7 @@ def revolve(
 ) -> dict[str, Any]:
     return build_parametric_part(
         fcstd_path,
-        [{"op": "revolve", "name": name, "body": body, "sketch": sketch, "axis": axis, "angle_deg": angle_deg, "reversed": reversed}],
+        [{"op": "groove" if cut else "revolve", "name": name, "body": body, "sketch": sketch, "axis": axis, "angle_deg": angle_deg, "cut": cut, "reversed": reversed}],
         body=body,
         **kwargs,
     )
@@ -287,6 +313,7 @@ def fillet_chamfer(
     *,
     size2_mm: float | None = None,
     edge_kind: str | None = None,
+    allow_critical_radius_backoff: bool = False,
     name: str | None = None,
     body: str | None = None,
     **kwargs: Any,
@@ -296,6 +323,7 @@ def fillet_chamfer(
         step: dict[str, Any] = {
             "op": "fillet", "name": name or "Fillet", "body": body,
             "edge_near_mm": edge_near_mm, "radius_mm": size_mm, "edge_kind": edge_kind,
+            "allow_critical_radius_backoff": allow_critical_radius_backoff,
         }
     elif k == "chamfer":
         step = {
@@ -314,6 +342,8 @@ def sweep_or_shell(
     profile_sketch: str | None = None,
     spine_sketch: str | None = None,
     frenet: bool = False,
+    solid: bool = True,
+    boolean_op: str = "none",
     remove_face_near_mm: list[list[float]] | None = None,
     thickness_mm: float | None = None,
     inward: bool = True,
@@ -327,14 +357,86 @@ def sweep_or_shell(
             "op": "pipe", "name": name or "AdditivePipe", "body": body,
             "profile_sketch": profile_sketch, "spine_sketch": spine_sketch, "frenet": frenet,
         }
+    elif k == "sweep":
+        step = {
+            "op": "sweep", "name": name or "Sweep", "body": body,
+            "profile_sketch": profile_sketch, "spine": spine_sketch, "frenet": frenet,
+            "solid": solid, "boolean_op": boolean_op,
+        }
     elif k == "thickness":
         step = {
             "op": "thickness", "name": name or "Thickness", "body": body,
             "remove_face_near_mm": remove_face_near_mm, "thickness_mm": thickness_mm, "inward": inward,
         }
     else:
-        return {"ok": False, "native_called": False, "errors": [f"kind must be 'pipe' or 'thickness', got {kind!r}"]}
+        return {"ok": False, "native_called": False, "errors": [f"kind must be 'pipe', 'sweep' or 'thickness', got {kind!r}"]}
     return build_parametric_part(fcstd_path, [step], body=body, **kwargs)
+
+
+def mirror(
+    fcstd_path: Path,
+    *,
+    features: list[str] | None = None,
+    plane: str = "XY_Plane",
+    mode: str = "body",
+    merge: bool = True,
+    target_object: str | None = None,
+    name: str = "Mirrored",
+    body: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{
+            "op": "mirror", "name": name, "body": body, "features": features or [],
+            "plane": plane, "mode": mode, "merge": merge, "target_object": target_object,
+        }],
+        body=body,
+        **kwargs,
+    )
+
+
+def helix(
+    fcstd_path: Path,
+    pitch_mm: float,
+    height_mm: float,
+    radius_mm: float,
+    *,
+    left_handed: bool = False,
+    start_angle_deg: float = 0.0,
+    origin_mm: list[float] | None = None,
+    axis: list[float] | None = None,
+    name: str = "Helix",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return build_parametric_part(
+        fcstd_path,
+        [{
+            "op": "helix", "name": name, "pitch_mm": pitch_mm, "height_mm": height_mm,
+            "radius_mm": radius_mm, "left_handed": left_handed,
+            "start_angle_deg": start_angle_deg, "origin_mm": origin_mm, "axis": axis,
+        }],
+        **kwargs,
+    )
+
+
+def export_model(
+    fcstd_path: Path,
+    output_path: Path,
+    *,
+    fmt: str = "step",
+    body: str | None = None,
+    freecadcmd: list[str] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    op = "export_stl" if fmt.lower() == "stl" else "export_step"
+    return build_parametric_part(
+        fcstd_path,
+        [{"op": op, "body": body, "output_path": str(Path(output_path).resolve())}],
+        body=body,
+        freecadcmd=freecadcmd,
+        timeout=timeout,
+    )
 
 
 def measure_body(
@@ -359,6 +461,7 @@ def assemble_parts(
     output_fcstd: Path,
     parts: list[dict[str, Any]],
     *,
+    mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
@@ -370,6 +473,7 @@ def assemble_parts(
             "action": "assemble",
             "out_fcstd": str(Path(output_fcstd).resolve()),
             "parts": parts,
+            "mates": mates or [],
             "clash_tol_mm3": clash_tol_mm3,
         },
         freecadcmd=freecadcmd,

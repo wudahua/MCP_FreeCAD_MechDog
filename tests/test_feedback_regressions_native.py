@@ -1,0 +1,311 @@
+"""Native FreeCAD regression tests for Mars Rover (12/31) and Nail Clipper (12/30) feedback."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+
+import pytest
+
+from freecad_mcp.crosscad.compiler import compile_ir_graph
+from freecad_mcp.tools import (
+    assemble_parts,
+    build_parametric_part,
+    export_model,
+    fillet_chamfer,
+    helix,
+    measure_body,
+    mirror,
+    sweep_or_shell,
+)
+
+ENV_CMD = os.environ.get("FREECAD_TEST_COMMAND")
+if ENV_CMD:
+    COMMAND: list[str] = json.loads(ENV_CMD)
+else:
+    pytest.skip("FREECAD_TEST_COMMAND not set", allow_module_level=True)
+
+
+def test_ir_concentric_ring_extrude_exact_area(tmp_path: Path) -> None:
+    """P0-1: concentric Ø15.7 / Ø12.7 x 100 mm must subtract inner circle, never add."""
+    graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {
+                "id": "sk_ring",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [
+                    {"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.0157},
+                    {"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.0127},
+                ],
+            },
+            {
+                "id": "pad_ring",
+                "type": "extrude",
+                "sketch": "sk_ring",
+                "operation": "boss",
+                "end": "blind",
+                "depth": 0.1,
+            },
+        ],
+    }
+    res = compile_ir_graph(graph, tmp_path / "p01_ring.FCStd", freecadcmd=COMMAND)
+    assert res["ok"], res
+    exp_vol_m3 = math.pi * (0.00785 ** 2 - 0.00635 ** 2) * 0.1
+    assert math.isclose(res["baseline"]["volume_m3"], exp_vol_m3, rel_tol=1e-5), res["baseline"]
+
+
+def test_ir_revolve_near_360_and_new_nodes_helix_sweep_mirror_pattern(tmp_path: Path) -> None:
+    """P0-2 & P2-8: near-360 revolve snap + IR helix/sweep/mirror/linear_pattern/surface_offset."""
+    # 1. Near-360 revolve (359.99999999 deg)
+    rev_graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {
+                "id": "sk_rev",
+                "type": "sketch",
+                "ref": {"datum": "top", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 0.0, 1.0]},
+                "profile": [{"kind": "rectangle", "cx": 0.015, "cy": 0.01, "width": 0.01, "height": 0.02}],
+            },
+            {
+                "id": "rev_1",
+                "type": "revolve",
+                "sketch": "sk_rev",
+                "operation": "boss",
+                "axis": {"x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 0.02},
+                "angle": math.radians(359.99999999),
+            },
+        ],
+    }
+    r_rev = compile_ir_graph(rev_graph, tmp_path / "near360.FCStd", freecadcmd=COMMAND)
+    assert r_rev["ok"], r_rev
+    exp_rev = math.pi * (0.02 ** 2 - 0.01 ** 2) * 0.02
+    assert math.isclose(r_rev["baseline"]["volume_m3"], exp_rev, rel_tol=1e-5)
+
+    # 2. Concentric ring sweep + linear_pattern + mirror
+    sw_graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {
+                "id": "sk_path",
+                "type": "sketch",
+                "ref": {"datum": "top", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 0.0, 1.0]},
+                "profile": [
+                    {"kind": "line", "x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 0.02},
+                    {"kind": "line", "x1": 0.0, "y1": 0.02, "x2": 0.0, "y2": 0.04},
+                ],
+            },
+            {
+                "id": "sk_prof",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [
+                    {"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.012},
+                    {"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.008},
+                ],
+            },
+            {"id": "sw_pipe", "type": "sweep", "sketch": "sk_prof", "path": "sk_path"},
+        ],
+    }
+    r_sw = compile_ir_graph(sw_graph, tmp_path / "ir_sweep.FCStd", freecadcmd=COMMAND)
+    assert r_sw["ok"], r_sw
+    exp_sw = math.pi * (0.006 ** 2 - 0.004 ** 2) * 0.04
+    assert math.isclose(r_sw["baseline"]["volume_m3"], exp_sw, rel_tol=1e-4)
+
+    # 3. Mirror + linear_pattern cut
+    mp_graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {"id": "base", "type": "box", "width": 0.1, "depth": 0.06, "height": 0.01},
+            {
+                "id": "sk_h",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [{"kind": "circle", "cx": -0.02, "cy": 0.015, "diameter": 0.006}],
+            },
+            {"id": "h1", "type": "extrude", "sketch": "sk_h", "operation": "cut", "end": "through_all"},
+            {"id": "pat", "type": "linear_pattern", "feature": "h1", "direction": [1.0, 0.0, 0.0], "spacing": 0.02, "count": 3},
+            {"id": "mir", "type": "mirror", "features": ["pat"], "plane": {"datum": "top", "offset": 0.0}},
+        ],
+    }
+    r_mp = compile_ir_graph(mp_graph, tmp_path / "ir_mir_pat.FCStd", freecadcmd=COMMAND)
+    assert r_mp["ok"], r_mp
+    exp_mp = 0.1 * 0.06 * 0.01 - 6.0 * math.pi * 0.003 ** 2 * 0.01
+    assert math.isclose(r_mp["baseline"]["volume_m3"], exp_mp, rel_tol=1e-5)
+
+    # 4. Helix + circular sweep
+    hx_graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [
+            {"id": "hx1", "type": "helix", "pitch": 0.01, "height": 0.02, "radius": 0.015},
+            {
+                "id": "sk_c",
+                "type": "sketch",
+                "ref": {"datum": "top", "offset": 0.0},
+                "frame": {"origin": [0.015, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 0.0, 1.0]},
+                "profile": [{"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.004}],
+            },
+            {"id": "sw_hx", "type": "sweep", "sketch": "sk_c", "path": "hx1"},
+        ],
+    }
+    r_hx = compile_ir_graph(hx_graph, tmp_path / "ir_helix_sweep.FCStd", freecadcmd=COMMAND)
+    assert r_hx["ok"], r_hx
+    assert r_hx["baseline"]["volume_m3"] > 0.0
+
+
+def test_critical_fillet_diagnostic_and_backoff(tmp_path: Path) -> None:
+    """P0-3 (Nail Clipper P05): Ø8 x 1.2 mm with R=1.2 fillet -> diagnostic or backoff."""
+    fc_path = tmp_path / "disc.FCStd"
+    r0 = build_parametric_part(
+        fc_path,
+        [
+            {"op": "create_body", "name": "Body"},
+            {"op": "create_sketch", "name": "SkDisc", "primitives": [{"type": "circle", "diameter": 8.0}]},
+            {"op": "pad", "sketch": "SkDisc", "length_mm": 1.2, "name": "PadDisc"},
+        ],
+        freecadcmd=COMMAND,
+    )
+    assert r0["ok"], r0
+
+    # Without backoff: returns structured CRITICAL_RADIUS_BOUNDARY diagnostic
+    r_fail = fillet_chamfer(
+        fc_path,
+        "fillet",
+        [[0.0, 4.0, 1.2]],
+        1.2,
+        edge_kind="circle",
+        output_fcstd=tmp_path / "disc_fail.FCStd",
+        allow_critical_radius_backoff=False,
+        freecadcmd=COMMAND,
+    )
+    assert r_fail["ok"] is False
+    diags = r_fail.get("fillet_diagnostics", {})
+    assert diags, f"Expected fillet_diagnostics in {r_fail}"
+    first_diag = next(iter(diags.values()))
+    assert first_diag["likely_cause"] == "CRITICAL_RADIUS_BOUNDARY"
+
+    # With backoff: succeeds and discloses effective_radius_mm
+    r_ok = fillet_chamfer(
+        fc_path,
+        "fillet",
+        [[0.0, 4.0, 1.2]],
+        1.2,
+        edge_kind="circle",
+        output_fcstd=tmp_path / "disc_ok.FCStd",
+        allow_critical_radius_backoff=True,
+        freecadcmd=COMMAND,
+    )
+    assert r_ok["ok"], r_ok
+    assert r_ok["steps"][0]["backoff_applied"] is True
+    assert r_ok["steps"][0]["effective_radius_mm"] < 1.2
+
+
+def test_body_tip_advancement_mirror_bspline_and_export(tmp_path: Path) -> None:
+    """P1-4, P1-5, P1-6: type alias, bspline, arc, mirror advancing body.Tip before Pocket, export."""
+    fc_path = tmp_path / "clip.FCStd"
+    res = build_parametric_part(
+        fc_path,
+        [
+            {"op": "create_body", "name": "Body"},
+            {"op": "create_sketch", "name": "SkBase", "primitives": [{"type": "rectangle", "cx": 0, "cy": 0, "width": 40, "height": 20}]},
+            {"op": "pad", "sketch": "SkBase", "length_mm": 6, "name": "PadBase"},
+            {"op": "create_sketch", "name": "SkBoss", "plane": "XY_Plane", "offset_mm": 6, "primitives": [{"type": "circle", "cx": 10, "cy": 0, "diameter": 6}]},
+            {"op": "pad", "sketch": "SkBoss", "length_mm": 5, "name": "PadBoss"},
+            {"op": "mirror", "features": ["PadBoss"], "plane": "YZ_Plane", "name": "MirBoss"},
+            {"op": "create_sketch", "name": "SkCut", "plane": "XY_Plane", "offset_mm": 11, "primitives": [{"type": "circle", "cx": -10, "cy": 0, "diameter": 3}]},
+            {"op": "pocket", "sketch": "SkCut", "mode": "through_all", "reversed": False, "name": "PktMir"},
+        ],
+        freecadcmd=COMMAND,
+    )
+    assert res["ok"], res
+    assert res["metrics"]["body_tip"] == "PktMir"
+    # Base 40x20x6 + 2 bosses (pi*3^2*5) - 1 through hole (pi*1.5^2*11)
+    exp_vol = 40 * 20 * 6 + 2 * math.pi * 9 * 5 - math.pi * 2.25 * 11
+    assert math.isclose(res["metrics"]["volume_mm3"], exp_vol, rel_tol=1e-4), res["metrics"]
+    assert "face_type_census" in res["metrics"]
+    assert res["metrics"]["face_type_census"]["Cylinder"] >= 3
+
+    # Export STEP
+    step_out = tmp_path / "clip.step"
+    exp = export_model(fc_path, step_out, fmt="step", freecadcmd=COMMAND)
+    assert exp["ok"] and step_out.is_file() and step_out.stat().st_size > 100
+
+    # Sketch with bspline + arc primitives
+    sp_res = build_parametric_part(
+        tmp_path / "bspline.FCStd",
+        [
+            {"op": "create_body", "name": "Body"},
+            {"op": "create_sketch", "name": "SkSp", "primitives": [
+                {"kind": "bspline", "points": [[0, 0], [10, 5], [20, 0]], "closed": False},
+                {"kind": "line", "x1": 20, "y1": 0, "x2": 0, "y2": 0},
+            ]},
+            {"op": "pad", "sketch": "SkSp", "length_mm": 4, "name": "PadSp"},
+        ],
+        freecadcmd=COMMAND,
+    )
+    assert sp_res["ok"] and sp_res["metrics"]["volume_mm3"] > 0.0
+
+
+def test_helix_sweep_and_transform13_assembly_measure(tmp_path: Path) -> None:
+    """P1-6 & P1-7: standalone helix + sweep + transform_13 assembly + Compound COM & census."""
+    hx_fc = tmp_path / "hx.FCStd"
+    r_hx = helix(hx_fc, 8.0, 16.0, 12.0, start_angle_deg=45.0, name="MyHelix", freecadcmd=COMMAND)
+    assert r_hx["ok"], r_hx
+
+    p_a = tmp_path / "part_a.FCStd"
+    r_a = build_parametric_part(
+        p_a,
+        [
+            {"op": "create_body", "name": "Body"},
+            {"op": "create_sketch", "name": "Sk", "primitives": [{"kind": "rectangle", "width": 10, "height": 10}]},
+            {"op": "pad", "sketch": "Sk", "length_mm": 10, "name": "Pad"},
+        ],
+        freecadcmd=COMMAND,
+    )
+    assert r_a["ok"], r_a
+
+    # Assemble 2 copies with 13-value homogeneous transform + mate metadata
+    asm_fc = tmp_path / "asm13.FCStd"
+    t13_shifted = [1, 0, 0, 0, 1, 0, 0, 0, 1, 30, 0, 0, 1]
+    t13_origin = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+    r_asm = assemble_parts(
+        asm_fc,
+        [
+            {"name": "BlockA", "fcstd_path": str(p_a), "transform_13": t13_origin},
+            {"name": "BlockB", "fcstd_path": str(p_a), "transform_13": t13_shifted},
+        ],
+        mates=[{"id": "m1", "mate_type": "distance", "value_mm": 20.0}],
+        freecadcmd=COMMAND,
+    )
+    assert r_asm["ok"] and r_asm["clash_free"] is True, r_asm
+    assert r_asm["mate_count"] == 1
+    assert math.isclose(r_asm["center_of_mass_mm"][0], 15.0, abs_tol=1e-4)
+    assert r_asm["face_type_census"]["Plane"] == 12
+    assert math.isclose(r_asm["tight_bbox_mm"]["dx"], 40.0, abs_tol=1e-3)
+
+    # Measure Part::Feature directly (non-Body)
+    m_res = measure_body(asm_fc, body="BlockB", freecadcmd=COMMAND)
+    assert m_res["ok"] and math.isclose(m_res["metrics"]["volume_mm3"], 1000.0, rel_tol=1e-4)

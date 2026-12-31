@@ -4,17 +4,18 @@
 >
 > 详见 [FORK.md](FORK.md)（上游基线与合规边界）与 [AGENTS.md](AGENTS.md)（`CrossCAD-IR §7.2` 异步协同协议）。
 
-### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.2.0` · 锁 `crosscad-ir v1.4.1`）
+### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.3.0` · 锁 `crosscad-ir v1.4.1`）
 
 - **离线 `L1/L2` 黑盒适配器**（`58/58` 冻结样件，严禁导入 FreeCAD，必报 `native_called: false`，已在 `CrossCAD-IR` PR #100 置 `✅`）：
   ```bash
   python -m freecad_mcp.crosscad.adapter --level L1 --in ir.json --out result.json
   python -m freecad_mcp.crosscad.adapter --level L2 --in ir.json --out result.json
   ```
-- **CrossCAD-IR 双向闭环 MCP 工具**（`26/26` 商业交接包 `L3 final_reload` 已在 PR #101 置 `✅` + 2 套原生 `1.4.0` 包 + 10 份 `crosscad-edit-trial/1` 回执已在 PR #102 合入，`L4 ◐`）：
-  `freecad_server_info`、`freecad_execute_ir`、`freecad_inspect_editable_parameters`、`freecad_l4_edit_parameter`、`freecad_export_ir`
-- **结构化原生 `PartDesign` 参数化建模工具**（带命名约束草图、`final_reload` 数值自验、STEP/STL 导出与装配干涉检测）：
-  `freecad_create_body`、`freecad_create_sketch`、`freecad_pad`、`freecad_pocket`、`freecad_revolve`、`freecad_hole`、`freecad_fillet_chamfer`、`freecad_sweep_or_shell`、`freecad_measure_body`、`freecad_build_parametric_part`、`freecad_assemble_parts`
+- **CrossCAD-IR 双向闭环 MCP 工具**（`26/26` 交接包 `L3 final_reload` 已在 PR #101 置 `✅`；`L4` Pilot #0–#3 `23/23` 已在 PR #104 合入，MVP-10 `9/10 + 1 GAP` 已提交 PR #105 冲刺 `L4 ✅ CERTIFIED`）：
+  `freecad_server_info`、`freecad_execute_ir`（支持 JSON 字符串 / `dict` / 文件路径）、`freecad_inspect_editable_parameters`、`freecad_l4_edit_parameter`、`freecad_export_ir`
+  - 已修复同心圆内孔布尔面减、近 `360°` 旋转角吸附，补齐 L3 `helix` / `sweep`（含同心环与自动排序 `Spine`）/ `mirror` / `linear_pattern` / `surface_offset`。
+- **结构化原生 `PartDesign` 参数化建模工具**（带命名约束草图、`kind`/`type` 兼容、`bspline`/`arc`、`body.Tip` 自动推进、临界圆角诊断与可选退避、OCCT 崩溃隔离、`Compound` 加权质心 + `face_type_census`、`transform_13` 装配与 `mates` 持久化）：
+  `freecad_create_body`、`freecad_create_sketch`、`freecad_pad`（`length`/`up_to_next`）、`freecad_pocket`（`length`/`through_all`/`up_to_next`）、`freecad_revolve`（含 `cut=True` Groove）、`freecad_hole`、`freecad_fillet_chamfer`（含 `allow_critical_radius_backoff`）、`freecad_sweep_or_shell`（`pipe`/`sweep`/`thickness`）、`freecad_mirror`、`freecad_helix`、`freecad_export_model`、`freecad_measure_body`、`freecad_build_parametric_part`、`freecad_assemble_parts`
 - **双版本 Windows CI 矩阵**：`FreeCAD 1.1.4` + `FreeCAD 26.3`（OCCT `8.0.2`）并行门禁。
 
 ---

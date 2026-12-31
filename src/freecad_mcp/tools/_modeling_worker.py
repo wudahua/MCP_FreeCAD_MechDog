@@ -132,6 +132,151 @@ def _tip_feature(body: Any) -> Any:
     return tip
 
 
+def _ordered_spine_edges(spine_obj: Any) -> list[str]:
+    """Return connected edge names ordered along a sketch or helix spine."""
+    shape = spine_obj.Shape
+    edges = list(shape.Edges)
+    if len(edges) <= 1:
+        return [f"Edge{i}" for i in range(1, len(edges) + 1)]
+    groups = Part.sortEdges(edges)
+    ordered = max(groups, key=len) if groups else edges
+    names: list[str] = []
+    used: set[int] = set()
+    for oe in ordered:
+        best_i = None
+        best_d = float("inf")
+        omid = oe.valueAt(0.5 * (oe.FirstParameter + oe.LastParameter))
+        ovtx = Part.Vertex(omid)
+        for idx, se in enumerate(edges, 1):
+            if idx in used:
+                continue
+            d = ovtx.distToShape(se)[0]
+            if d < best_d:
+                best_d = d
+                best_i = idx
+        if best_i is not None:
+            used.add(best_i)
+            names.append(f"Edge{best_i}")
+    return names if names else [f"Edge{i}" for i in range(1, len(edges) + 1)]
+
+
+def _face_type_census(shape: Part.Shape) -> dict[str, int]:
+    census: dict[str, int] = {
+        "Plane": 0,
+        "Cylinder": 0,
+        "Cone": 0,
+        "Sphere": 0,
+        "Torus": 0,
+        "BSplineSurface": 0,
+        "other": 0,
+    }
+    for face in getattr(shape, "Faces", []):
+        sname = type(face.Surface).__name__.lower()
+        if "plane" in sname:
+            census["Plane"] += 1
+        elif "cylinder" in sname:
+            census["Cylinder"] += 1
+        elif "cone" in sname:
+            census["Cone"] += 1
+        elif "sphere" in sname:
+            census["Sphere"] += 1
+        elif "torus" in sname:
+            census["Torus"] += 1
+        elif "bspline" in sname:
+            census["BSplineSurface"] += 1
+        else:
+            census["other"] += 1
+    return census
+
+
+def _shape_center_of_mass_mm(shape: Part.Shape) -> list[float] | None:
+    solids = list(getattr(shape, "Solids", []))
+    if not solids:
+        return None
+    if len(solids) == 1:
+        com = solids[0].CenterOfMass
+        return [float(com.x), float(com.y), float(com.z)]
+    total_vol = sum(float(s.Volume) for s in solids)
+    if total_vol <= 0.0:
+        return None
+    wx = sum(float(s.Volume) * float(s.CenterOfMass.x) for s in solids) / total_vol
+    wy = sum(float(s.Volume) * float(s.CenterOfMass.y) for s in solids) / total_vol
+    wz = sum(float(s.Volume) * float(s.CenterOfMass.z) for s in solids) / total_vol
+    return [wx, wy, wz]
+
+
+def _diagnose_fillet_edges(shape: Part.Shape, edge_names: list[str], radius_mm: float) -> dict[str, Any]:
+    """Estimate adjacent face span and G1 tangent chain length for fillet failure diagnostics."""
+    adj_spans: list[float] = []
+    chain_count = 0
+    edge_map = {f"Edge{i}": e for i, e in enumerate(shape.Edges, 1)}
+    selected = [edge_map[n] for n in edge_names if n in edge_map]
+    for edge in selected:
+        # Compute shortest face extent among faces sharing this edge
+        eh = edge.hashCode()
+        for face in shape.Faces:
+            if any(fe.hashCode() == eh for fe in face.Edges):
+                bb = face.BoundBox
+                spans = [s for s in (bb.XLength, bb.YLength, bb.ZLength) if s > 1e-6]
+                if spans:
+                    adj_spans.append(min(spans))
+        # Estimate tangent neighbors (G1 continuity check at endpoints)
+        chain_count += 1
+        for param in (edge.FirstParameter, edge.LastParameter):
+            pt = edge.valueAt(param)
+            try:
+                t_e = edge.tangentAt(param)
+            except Exception:
+                continue
+            for other in shape.Edges:
+                if other.hashCode() == eh:
+                    continue
+                for oparam in (other.FirstParameter, other.LastParameter):
+                    if other.valueAt(oparam).distanceToPoint(pt) < 1e-4:
+                        try:
+                            t_o = other.tangentAt(oparam)
+                            if abs(t_e.dot(t_o)) > 0.985:
+                                chain_count += 1
+                        except Exception:
+                            pass
+    min_span = min(adj_spans) if adj_spans else None
+    is_critical = min_span is not None and (
+        abs(radius_mm - min_span) <= max(0.05, 0.02 * min_span)
+        or abs(2.0 * radius_mm - min_span) <= max(0.05, 0.02 * min_span)
+        or radius_mm > min_span
+    )
+    likely = "CRITICAL_RADIUS_BOUNDARY" if is_critical else "TANGENT_CHAIN_OR_KERNEL_LIMIT"
+    suggested = round(max(0.001, radius_mm - 1e-3), 4) if is_critical else (
+        round(min_span * 0.45, 4) if min_span else round(radius_mm * 0.5, 4)
+    )
+    return {
+        "requested_radius_mm": radius_mm,
+        "edges": edge_names,
+        "min_adjacent_span_mm": min_span,
+        "estimated_tangent_chain_edges": chain_count,
+        "likely_cause": likely,
+        "suggested_radius_mm": suggested,
+    }
+
+
+def _target_measure_object(doc: Any, name: str | None) -> Any:
+    if name:
+        obj = doc.getObject(name)
+        if obj is None:
+            raise ValueError(f"Object {name!r} not found")
+        return obj
+    bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
+    if bodies:
+        return bodies[-1]
+    res_name = doc.Meta.get("crosscad_result_object")
+    if res_name and doc.getObject(res_name) is not None:
+        return doc.getObject(res_name)
+    shaped = [o for o in doc.Objects if hasattr(o, "Shape") and o.Shape is not None and not o.Shape.isNull()]
+    if shaped:
+        return shaped[-1]
+    raise ValueError("No PartDesign::Body or solid shape object exists in document")
+
+
 def _body_by_name(doc: Any, body_name: str | None) -> Any:
     if body_name:
         obj = doc.getObject(body_name)
@@ -147,7 +292,10 @@ def _body_by_name(doc: Any, body_name: str | None) -> Any:
 def _add_sketch_geometry(sk: Any, sk_id: str, primitives: list[dict[str, Any]]) -> None:
     geo_offset = len(sk.Geometry)
     for prim in primitives:
-        kind = str(prim["kind"]).lower()
+        raw_kind = prim.get("kind") or prim.get("type")
+        if not raw_kind:
+            raise ValueError("Sketch primitive missing required 'kind' (or 'type') field")
+        kind = str(raw_kind).lower()
         construction = bool(prim.get("construction", False))
         base_idx = len(sk.Geometry)
 
@@ -271,6 +419,27 @@ def _add_sketch_geometry(sk: Any, sk_id: str, primitives: list[dict[str, Any]]) 
             for i in range(sides):
                 sk.addConstraint(Sketcher.Constraint("Coincident", base_idx + i, 2, base_idx + (i + 1) % sides, 1))
 
+        elif kind == "arc":
+            cx = float(prim.get("cx", 0.0))
+            cy = float(prim.get("cy", 0.0))
+            rad = float(prim["radius"])
+            a1 = math.radians(float(prim["start_angle_deg"]))
+            a2 = math.radians(float(prim["end_angle_deg"]))
+            sk.addGeometry(
+                Part.ArcOfCircle(Part.Circle(App.Vector(cx, cy, 0), App.Vector(0, 0, 1), rad), a1, a2),
+                construction,
+            )
+
+        elif kind == "bspline":
+            raw_pts = prim["points"]
+            closed = bool(prim.get("closed", False))
+            pts = [App.Vector(float(p[0]), float(p[1]), 0.0) for p in raw_pts]
+            if len(pts) < 2:
+                raise ValueError("bspline requires at least 2 points")
+            curve = Part.BSplineCurve()
+            curve.interpolate(pts, PeriodicFlag=closed)
+            sk.addGeometry(curve, construction)
+
         else:
             raise ValueError(f"Unsupported sketch primitive kind: {kind!r}")
 
@@ -321,7 +490,12 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Sketch {step['sketch']!r} not found")
         pad = body.newObject("PartDesign::Pad", str(step.get("name", "Pad")))
         pad.Profile = sk
-        pad.Length = float(step["length_mm"])
+        mode = str(step.get("mode", "length")).lower()
+        if mode == "up_to_next":
+            pad.Type = "UpToFirst"
+        else:
+            pad.Type = "Length"
+            pad.Length = float(step["length_mm"])
         pad.Midplane = bool(step.get("symmetric", False))
         pad.Reversed = bool(step.get("reversed", False))
         doc.recompute()
@@ -337,6 +511,8 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         mode = str(step.get("mode", "length")).lower()
         if mode == "through_all":
             pkt.Type = "ThroughAll"
+        elif mode == "up_to_next":
+            pkt.Type = "UpToFirst"
         else:
             pkt.Type = "Length"
             pkt.Length = float(step["length_mm"])
@@ -345,12 +521,15 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         doc.recompute()
         return {"op": op, "created": pkt.Name, "body": body.Name}
 
-    if op == "revolve":
+    if op in ("revolve", "groove"):
         body = _body_by_name(doc, step.get("body"))
         sk = doc.getObject(str(step["sketch"]))
         if sk is None:
             raise ValueError(f"Sketch {step['sketch']!r} not found")
-        rev = body.newObject("PartDesign::Revolution", str(step.get("name", "Revolution")))
+        is_cut = (op == "groove") or bool(step.get("cut", False))
+        ftype = "PartDesign::Groove" if is_cut else "PartDesign::Revolution"
+        default_name = "Groove" if is_cut else "Revolution"
+        rev = body.newObject(ftype, str(step.get("name", default_name)))
         rev.Profile = sk
         axis = str(step.get("axis", "V")).lower()
         if axis in ("v", "v_axis"):
@@ -364,10 +543,13 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         else:
             ax_name = AXIS_MAP.get(axis, "Z_Axis")
             rev.ReferenceAxis = (_get_origin_feature(doc, body, ax_name), [""])
-        rev.Angle = float(step.get("angle_deg", 360.0))
+        angle_deg = float(step.get("angle_deg", 360.0))
+        if 359.999 <= abs(angle_deg) <= 360.001:
+            angle_deg = math.copysign(360.0, angle_deg)
+        rev.Angle = angle_deg
         rev.Reversed = bool(step.get("reversed", False))
         doc.recompute()
-        return {"op": op, "created": rev.Name, "body": body.Name}
+        return {"op": op, "created": rev.Name, "cut": is_cut, "angle_deg": angle_deg, "body": body.Name}
 
     if op == "hole":
         body = _body_by_name(doc, step.get("body"))
@@ -401,11 +583,51 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         body = _body_by_name(doc, step.get("body"))
         tip = _tip_feature(body)
         edges = _find_edges(tip.Shape, step["edge_near_mm"], edge_kind=step.get("edge_kind"))
+        req_r = float(step["radius_mm"])
+        allow_backoff = bool(step.get("allow_critical_radius_backoff", False))
         fil = body.newObject("PartDesign::Fillet", str(step.get("name", "Fillet")))
         fil.Base = (tip, edges)
-        fil.Radius = float(step["radius_mm"])
+        fil.Radius = req_r
         doc.recompute()
-        return {"op": op, "created": fil.Name, "edges": edges, "body": body.Name}
+
+        def _fil_ok(obj: Any) -> bool:
+            if "Invalid" in getattr(obj, "State", []) or "Error" in getattr(obj, "State", []):
+                return False
+            sh = getattr(obj, "Shape", None)
+            return sh is not None and not sh.isNull() and bool(sh.Solids) and float(sh.Volume) > 0.0
+
+        eff_r = req_r
+        backoff_applied = False
+        diag: dict[str, Any] | None = None
+        if not _fil_ok(fil):
+            diag = _diagnose_fillet_edges(tip.Shape, edges, req_r)
+            if allow_backoff:
+                fil_name = fil.Name
+                for cand in (req_r - 1e-4, req_r - 1e-3, req_r * 0.999):
+                    if cand <= 0.0:
+                        continue
+                    doc.removeObject(fil.Name)
+                    body.Tip = tip
+                    fil = body.newObject("PartDesign::Fillet", fil_name)
+                    fil.Base = (tip, edges)
+                    fil.Radius = cand
+                    doc.recompute()
+                    if _fil_ok(fil):
+                        eff_r = cand
+                        backoff_applied = True
+                        break
+        out: dict[str, Any] = {
+            "op": op,
+            "created": fil.Name,
+            "edges": edges,
+            "requested_radius_mm": req_r,
+            "effective_radius_mm": eff_r,
+            "backoff_applied": backoff_applied,
+            "body": body.Name,
+        }
+        if diag is not None:
+            out["fillet_diagnostics"] = diag
+        return out
 
     if op == "chamfer":
         body = _body_by_name(doc, step.get("body"))
@@ -430,12 +652,112 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("pipe requires existing profile_sketch and spine_sketch")
         pipe = body.newObject("PartDesign::AdditivePipe", str(step.get("name", "AdditivePipe")))
         pipe.Profile = prof
-        spine_edges = [f"Edge{i}" for i in range(1, len(spine.Shape.Edges) + 1)]
-        pipe.Spine = (spine, spine_edges)
+        pipe.Spine = (spine, _ordered_spine_edges(spine))
         if bool(step.get("frenet", False)):
             pipe.Mode = "Frenet"
+        body.Tip = pipe
         doc.recompute()
         return {"op": op, "created": pipe.Name, "body": body.Name}
+
+    if op == "helix":
+        helix = doc.addObject("Part::Helix", str(step.get("name", "Helix")))
+        helix.Pitch = float(step["pitch_mm"])
+        helix.Height = float(step["height_mm"])
+        helix.Radius = float(step["radius_mm"])
+        if bool(step.get("left_handed", False)):
+            helix.LocalCoord = 1
+        start_deg = float(step.get("start_angle_deg", 0.0) or 0.0)
+        orig = [float(x) for x in (step.get("origin_mm") or [0.0, 0.0, 0.0])]
+        rot = App.Rotation(App.Vector(0, 0, 1), start_deg) if abs(start_deg) > 1e-9 else App.Rotation()
+        ax = step.get("axis")
+        if isinstance(ax, list) and len(ax) == 3:
+            av = App.Vector(float(ax[0]), float(ax[1]), float(ax[2]))
+            if av.Length > 1e-9:
+                av.normalize()
+                rot = App.Rotation(App.Vector(0, 0, 1), av).multiply(rot)
+        helix.Placement = App.Placement(App.Vector(*orig), rot)
+        doc.recompute()
+        return {"op": op, "created": helix.Name}
+
+    if op == "sweep":
+        prof = doc.getObject(str(step["profile_sketch"]))
+        spine_name = str(step.get("spine") or step.get("spine_sketch") or "")
+        spine = doc.getObject(spine_name)
+        if prof is None or spine is None:
+            raise ValueError(f"sweep requires existing profile_sketch and spine (got {step.get('profile_sketch')!r}, {spine_name!r})")
+        name = str(step.get("name", "Sweep"))
+        solid_flag = bool(step.get("solid", True))
+        frenet_flag = bool(step.get("frenet", True))
+        ordered_edges = _ordered_spine_edges(spine)
+        prof_wires = list(prof.Shape.Wires)
+        if solid_flag and len(prof_wires) > 1:
+            ranked = sorted(prof_wires, key=lambda w: abs(Part.Face(w).Area), reverse=True)
+            pw = Part.Wire([spine.Shape.Edges[int(e[4:]) - 1] for e in ordered_edges])
+            outer_sh = pw.makePipeShell([ranked[0]], True, frenet_flag)
+            for iw in ranked[1:]:
+                outer_sh = outer_sh.cut(pw.makePipeShell([iw], True, frenet_flag))
+            sw = doc.addObject("Part::Feature", name)
+            sw.Shape = outer_sh
+        else:
+            sw = doc.addObject("Part::Sweep", name)
+            sw.Sections = [prof]
+            sw.Spine = (spine, ordered_edges)
+            sw.Solid = solid_flag
+            sw.Frenet = frenet_flag
+        doc.recompute()
+        meta = dict(doc.Meta)
+        bool_op = str(step.get("boolean_op", "none")).lower()
+        target_name = step.get("target_object") or meta.get("crosscad_result_object")
+        if bool_op in ("fuse", "cut") and target_name and doc.getObject(target_name) is not None:
+            base_obj = doc.getObject(target_name)
+            bobj = doc.addObject("Part::Fuse" if bool_op == "fuse" else "Part::Cut", f"{name}_{bool_op}")
+            bobj.Base = base_obj
+            bobj.Tool = sw
+            doc.recompute()
+            meta["crosscad_result_object"] = bobj.Name
+            doc.Meta = meta
+            return {"op": op, "created": bobj.Name, "sweep_object": sw.Name, "spine_edges": ordered_edges}
+        meta["crosscad_result_object"] = sw.Name
+        doc.Meta = meta
+        return {"op": op, "created": sw.Name, "spine_edges": ordered_edges}
+
+    if op == "mirror":
+        mode = str(step.get("mode", "body")).lower()
+        plane_key = str(step.get("plane", "XY_Plane")).lower()
+        origin_name = PLANE_MAP.get(plane_key, "XY_Plane")
+        if mode == "solid":
+            src_name = str(step.get("target_object") or doc.Meta.get("crosscad_result_object") or "")
+            src_obj = doc.getObject(src_name) if src_name else None
+            if src_obj is None:
+                raise ValueError("mirror mode='solid' requires an existing solid target_object")
+            normals = {"XY_Plane": (0, 0, 1), "XZ_Plane": (0, 1, 0), "YZ_Plane": (1, 0, 0)}
+            n = normals[origin_name]
+            mir = doc.addObject("Part::Mirroring", str(step.get("name", "Mirror")))
+            mir.Source = src_obj
+            mir.Normal = n
+            mir.Base = tuple(float(x) for x in (step.get("base_mm") or [0.0, 0.0, 0.0]))
+            doc.recompute()
+            if bool(step.get("merge", True)):
+                fuse = doc.addObject("Part::Fuse", f"{mir.Name}_merged")
+                fuse.Base = src_obj
+                fuse.Tool = mir
+                doc.recompute()
+                meta = dict(doc.Meta)
+                meta["crosscad_result_object"] = fuse.Name
+                doc.Meta = meta
+                return {"op": op, "created": fuse.Name, "mirror_object": mir.Name}
+            meta = dict(doc.Meta)
+            meta["crosscad_result_object"] = mir.Name
+            doc.Meta = meta
+            return {"op": op, "created": mir.Name}
+        body = _body_by_name(doc, step.get("body"))
+        feats = [doc.getObject(str(fn)) for fn in step["features"]]
+        mir = body.newObject("PartDesign::Mirrored", str(step.get("name", "Mirrored")))
+        mir.Originals = feats
+        mir.MirrorPlane = (_get_origin_feature(doc, body, origin_name), [""])
+        body.Tip = mir
+        doc.recompute()
+        return {"op": op, "created": mir.Name, "body": body.Name, "body_tip": body.Tip.Name if body.Tip else None}
 
     if op == "thickness":
         body = _body_by_name(doc, step.get("body"))
@@ -459,8 +781,9 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         pp.Axis = (_get_origin_feature(doc, body, ax_name), [""])
         pp.Angle = float(step.get("angle_deg", 360.0))
         pp.Occurrences = int(step["count"])
+        body.Tip = pp
         doc.recompute()
-        return {"op": op, "created": pp.Name, "body": body.Name}
+        return {"op": op, "created": pp.Name, "body": body.Name, "body_tip": body.Tip.Name if body.Tip else None}
 
     if op == "linear_pattern":
         body = _body_by_name(doc, step.get("body"))
@@ -471,17 +794,18 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
         lp.Direction = (_get_origin_feature(doc, body, ax_name), [""])
         lp.Length = float(step["length_mm"])
         lp.Occurrences = int(step["count"])
+        body.Tip = lp
         doc.recompute()
-        return {"op": op, "created": lp.Name, "body": body.Name}
+        return {"op": op, "created": lp.Name, "body": body.Name, "body_tip": body.Tip.Name if body.Tip else None}
 
     if op in ("export_step", "export_stl"):
-        body = _body_by_name(doc, step.get("body"))
+        target = _target_measure_object(doc, step.get("body"))
         out_path = Path(str(step["output_path"])).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if op == "export_step":
-            body.Shape.exportStep(str(out_path))
+            target.Shape.exportStep(str(out_path))
         else:
-            body.Shape.exportStl(str(out_path))
+            target.Shape.exportStl(str(out_path))
         return {"op": op, "exported_path": str(out_path), "size_bytes": out_path.stat().st_size}
 
     raise ValueError(f"Unsupported parametric modeling op: {op!r}")
@@ -520,15 +844,25 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
             "assertion_failures": ["body has no solid geometry yet"] if expect else [],
         }
     solid = solids[0] if len(solids) == 1 else shape
-    vol_mm3 = float(solid.Volume)
+    vol_mm3 = float(sum(float(s.Volume) for s in solids)) if len(solids) > 1 else float(solid.Volume)
     area_mm2 = float(solid.Area)
-    com = solid.CenterOfMass
+    com_list = _shape_center_of_mass_mm(shape)
     bb = shape.optimalBoundingBox()
-    m = solid.MatrixOfInertia
+    m = solids[0].MatrixOfInertia if len(solids) == 1 else shape.MatrixOfInertia
+    face_census = _face_type_census(shape)
+    tip_obj = getattr(body, "Tip", None)
+    tip_name = tip_obj.Name if tip_obj is not None else None
 
     tree: list[dict[str, Any]] = []
     for feat in getattr(body, "Group", []):
-        entry: dict[str, Any] = {"name": feat.Name, "type": feat.TypeId}
+        entry: dict[str, Any] = {
+            "name": feat.Name,
+            "type": feat.TypeId,
+            "is_tip": feat.Name == tip_name,
+        }
+        bf = getattr(feat, "BaseFeature", None)
+        if bf is not None:
+            entry["base_feature"] = bf.Name
         if feat.TypeId == "Sketcher::SketchObject":
             named = [
                 {"name": c.Name, "type": c.Type, "value_mm": float(feat.getDatum(c.Name).Value)}
@@ -547,9 +881,10 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
 
     metrics = {
         "body_name": body.Name,
+        "body_tip": tip_name,
         "volume_mm3": vol_mm3,
         "area_mm2": area_mm2,
-        "center_of_mass_mm": [float(com.x), float(com.y), float(com.z)],
+        "center_of_mass_mm": com_list,
         "tight_bbox_mm": {
             "min": [float(bb.XMin), float(bb.YMin), float(bb.ZMin)],
             "max": [float(bb.XMax), float(bb.YMax), float(bb.ZMax)],
@@ -572,6 +907,8 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
             "edges": len(shape.Edges),
             "vertices": len(shape.Vertexes),
         },
+        "topology_note": "OCCT seam edges/vertices on periodic cylinders/spheres may differ from SolidWorks/Creo counts.",
+        "face_type_census": face_census,
         "is_valid": bool(shape.isValid()),
         "errored_objects": errored,
         "errored_details": errored_details,
@@ -619,6 +956,28 @@ def _rotation_from_spec(spec: dict[str, Any]) -> App.Rotation:
     return App.Rotation(rz, ry, rx)
 
 
+def _placement_from_spec(spec: dict[str, Any]) -> App.Placement:
+    t13 = spec.get("transform_13")
+    if isinstance(t13, list) and len(t13) == 13:
+        r = [float(x) for x in t13[:9]]
+        tx, ty, tz = float(t13[9]), float(t13[10]), float(t13[11])
+        scale = float(t13[12])
+        if str(spec.get("rotation_order", "row_major")) == "column_major":
+            r00, r10, r20, r01, r11, r21, r02, r12, r22 = r
+        else:
+            r00, r01, r02, r10, r11, r12, r20, r21, r22 = r
+        mat = App.Matrix(
+            r00 * scale, r01 * scale, r02 * scale, tx,
+            r10 * scale, r11 * scale, r12 * scale, ty,
+            r20 * scale, r21 * scale, r22 * scale, tz,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        return App.Placement(mat)
+    tx, ty, tz = [float(x) for x in spec.get("translation_mm", [0.0, 0.0, 0.0])]
+    rot = _rotation_from_spec(spec)
+    return App.Placement(App.Vector(tx, ty, tz), rot)
+
+
 def run_modeling_job(job_path: str) -> None:
     job = json.loads(Path(job_path).read_text(encoding="utf-8"))
     action = str(job["action"])
@@ -629,12 +988,12 @@ def run_modeling_job(job_path: str) -> None:
         fcstd = str(job["fcstd_path"])
         doc = App.openDocument(fcstd)
         try:
-            body = _body_by_name(doc, job.get("body"))
+            target = _target_measure_object(doc, job.get("body"))
             payload = {
                 "ok": True,
                 "verify_mode": "final_reload",
                 "fcstd_path": fcstd,
-                "metrics": _measure_body_dict(doc, body, job.get("expect")),
+                "metrics": _measure_body_dict(doc, target, job.get("expect")),
                 "freecad_version": ".".join(App.Version()[:3]),
                 "occt_version": Part.OCC_VERSION,
             }
@@ -647,6 +1006,7 @@ def run_modeling_job(job_path: str) -> None:
     if action == "assemble":
         out_fcstd = str(job["out_fcstd"])
         Path(out_fcstd).parent.mkdir(parents=True, exist_ok=True)
+        mates = job.get("mates") or []
         asm_doc = App.newDocument("Assembly")
         placed_names: list[str] = []
         try:
@@ -661,12 +1021,14 @@ def run_modeling_job(job_path: str) -> None:
                     shape = src_obj.Shape.copy()
                 finally:
                     App.closeDocument(src_doc.Name)
-                tx, ty, tz = [float(x) for x in item.get("translation_mm", [0.0, 0.0, 0.0])]
-                rot = _rotation_from_spec(item)
-                shape.Placement = App.Placement(App.Vector(tx, ty, tz), rot)
+                shape.Placement = _placement_from_spec(item)
                 obj = asm_doc.addObject("Part::Feature", str(item["name"]))
                 obj.Shape = shape
                 placed_names.append(obj.Name)
+            meta = dict(asm_doc.Meta)
+            meta["crosscad_mates"] = json.dumps(mates, ensure_ascii=False)
+            meta["crosscad_components"] = json.dumps(placed_names)
+            asm_doc.Meta = meta
             asm_doc.recompute()
             asm_doc.saveAs(out_fcstd)
         finally:
@@ -677,6 +1039,10 @@ def run_modeling_job(job_path: str) -> None:
             objs = [reloaded.getObject(n) for n in placed_names]
             total_vol = sum(float(o.Shape.Volume) for o in objs)
             total_area = sum(float(o.Shape.Area) for o in objs)
+            compound = Part.makeCompound([o.Shape for o in objs])
+            bb = compound.optimalBoundingBox()
+            com_mm = _shape_center_of_mass_mm(compound)
+            census = _face_type_census(compound)
             clashes: list[dict[str, Any]] = []
             clash_tol = float(job.get("clash_tol_mm3", 1e-3))
             for i in range(len(objs)):
@@ -689,13 +1055,24 @@ def run_modeling_job(job_path: str) -> None:
                             "part_b": objs[j].Name,
                             "overlap_volume_mm3": ov,
                         })
+            stored_mates = json.loads(reloaded.Meta.get("crosscad_mates", "[]"))
             payload = {
                 "ok": True,
                 "verify_mode": "final_reload",
                 "fcstd_path": out_fcstd,
                 "part_count": len(objs),
+                "mate_count": len(stored_mates),
                 "total_volume_mm3": total_vol,
                 "total_area_mm2": total_area,
+                "center_of_mass_mm": com_mm,
+                "tight_bbox_mm": {
+                    "min": [float(bb.XMin), float(bb.YMin), float(bb.ZMin)],
+                    "max": [float(bb.XMax), float(bb.YMax), float(bb.ZMax)],
+                    "dx": float(bb.XLength),
+                    "dy": float(bb.YLength),
+                    "dz": float(bb.ZLength),
+                },
+                "face_type_census": census,
                 "clashes": clashes,
                 "clash_free": len(clashes) == 0,
                 "freecad_version": ".".join(App.Version()[:3]),
@@ -734,6 +1111,11 @@ def run_modeling_job(job_path: str) -> None:
                 )
                 for o in errored_objs
             }
+            fillet_diags = {
+                sr["created"]: sr["fillet_diagnostics"]
+                for sr in step_results
+                if sr.get("fillet_diagnostics") and sr.get("created") in errored
+            }
             payload = {
                 "ok": False,
                 "error": f"Feature regeneration failed on objects: {errored}",
@@ -742,6 +1124,8 @@ def run_modeling_job(job_path: str) -> None:
                 "freecad_version": ".".join(App.Version()[:3]),
                 "steps": step_results,
             }
+            if fillet_diags:
+                payload["fillet_diagnostics"] = fillet_diags
             out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return
         doc.saveAs(out_fcstd)
@@ -751,8 +1135,8 @@ def run_modeling_job(job_path: str) -> None:
     # Mandatory final_reload verification from saved .FCStd
     reloaded = App.openDocument(out_fcstd)
     try:
-        body = _body_by_name(reloaded, job.get("body"))
-        metrics = _measure_body_dict(reloaded, body, job.get("expect"))
+        target = _target_measure_object(reloaded, job.get("body"))
+        metrics = _measure_body_dict(reloaded, target, job.get("expect"))
         payload = {
             "ok": bool(metrics["assertions_passed"]) and bool(metrics["is_valid"]) and not metrics["errored_objects"],
             "verify_mode": "final_reload",

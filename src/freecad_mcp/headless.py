@@ -32,6 +32,26 @@ class HeadlessCancelled(RuntimeError):
     """The caller cancelled this headless invocation."""
 
 
+def classify_kernel_crash(returncode: int | None, output: str = "") -> dict[str, Any] | None:
+    """Detect native OCCT/FreeCAD process crashes (Windows Access violation / Unix SIGSEGV)."""
+    lower = (output or "").lower()
+    is_win_av = returncode in (-1073741819, 3221225477) or "access violation" in lower
+    is_segv = returncode in (-11, 139) or bool(re.search(r"(?m)^Program received signal (SIGSEGV|SIGABRT|SIGBUS)", output or ""))
+    if not (is_win_av or is_segv):
+        return None
+    reason = "Windows Access violation (0xC0000005)" if is_win_av else f"native signal (exit={returncode})"
+    return {
+        "error_class": "OCCT_KERNEL_CRASH",
+        "crashed": True,
+        "crash_reason": reason,
+        "message": (
+            f"Isolated headless FreeCAD subprocess crashed ({reason}); the MCP server remains healthy. "
+            "For tangent/equal-diameter intersection fillets, try reducing radius, segmenting the solid, "
+            "or using an equivalent loft/blend surface."
+        ),
+    }
+
+
 def _check_cancelled() -> None:
     event = cancellation_event.get()
     if event is not None and event.is_set():

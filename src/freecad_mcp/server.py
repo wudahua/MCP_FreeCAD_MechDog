@@ -79,6 +79,7 @@ RESTRICTED_TOOLS = frozenset({
     "freecad_create_body", "freecad_create_sketch", "freecad_pad",
     "freecad_pocket", "freecad_revolve", "freecad_hole",
     "freecad_fillet_chamfer", "freecad_sweep_or_shell",
+    "freecad_mirror", "freecad_helix", "freecad_export_model",
     "freecad_measure_body", "freecad_build_parametric_part",
     "freecad_assemble_parts",
     "run_fem_analysis", "reload_document", "insert_part_from_library",
@@ -1122,13 +1123,13 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
 @tool
 def freecad_execute_ir(
     ctx: Context,
-    ir_json: str | None = None,
+    ir_json: str | dict[str, Any] | None = None,
     ir_file: str | None = None,
     output_fcstd: str | None = None,
     package_root: str | None = None,
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Compile a CrossCAD-IR graph into a native .FCStd with final_reload SI baseline."""
+    """Compile a CrossCAD-IR graph (str JSON, dict, or file path) into a native .FCStd with final_reload SI baseline."""
     import json
     import tempfile
     from pathlib import Path
@@ -1157,7 +1158,7 @@ def freecad_execute_ir(
             timeout=timeout,
         )
     else:
-        graph = json.loads(ir_json or "{}")
+        graph = ir_json if isinstance(ir_json, dict) else json.loads(ir_json or "{}")
         res = compile_ir_graph(
             graph,
             target,
@@ -1309,7 +1310,8 @@ def freecad_pad(
     ctx: Context,
     fcstd_path: str,
     sketch: str,
-    length_mm: float,
+    length_mm: float | None = None,
+    mode: str = "length",
     name: str = "Pad",
     body: str | None = None,
     symmetric: bool = False,
@@ -1318,7 +1320,7 @@ def freecad_pad(
     output_fcstd: str | None = None,
     timeout: PositiveTimeout = 60.0,
 ) -> ToolResponse:
-    """Add a PartDesign::Pad feature with reloaded numerical verification."""
+    """Add a PartDesign::Pad feature (length or up_to_next) with reloaded numerical verification."""
     from pathlib import Path
     from .tools import pad
 
@@ -1326,6 +1328,7 @@ def freecad_pad(
         Path(fcstd_path),
         sketch,
         length_mm,
+        mode=mode,
         name=name,
         body=body,
         symmetric=symmetric,
@@ -1379,6 +1382,7 @@ def freecad_revolve(
     sketch: str,
     axis: str = "V",
     angle_deg: float = 360.0,
+    cut: bool = False,
     name: str = "Revolution",
     body: str | None = None,
     reversed: bool = False,
@@ -1386,7 +1390,7 @@ def freecad_revolve(
     output_fcstd: str | None = None,
     timeout: PositiveTimeout = 60.0,
 ) -> ToolResponse:
-    """Add a PartDesign::Revolution feature with reloaded numerical verification."""
+    """Add a PartDesign::Revolution or Groove (cut=True) feature with reloaded verification."""
     from pathlib import Path
     from .tools import revolve
 
@@ -1395,6 +1399,7 @@ def freecad_revolve(
         sketch,
         axis=axis,
         angle_deg=angle_deg,
+        cut=cut,
         name=name,
         body=body,
         reversed=reversed,
@@ -1457,13 +1462,14 @@ def freecad_fillet_chamfer(
     size_mm: float,
     size2_mm: float | None = None,
     edge_kind: str | None = None,
+    allow_critical_radius_backoff: bool = False,
     name: str | None = None,
     body: str | None = None,
     expect: dict[str, Any] | None = None,
     output_fcstd: str | None = None,
     timeout: PositiveTimeout = 60.0,
 ) -> ToolResponse:
-    """Add a PartDesign::Fillet or PartDesign::Chamfer matched by 3D edge anchor points."""
+    """Add a PartDesign::Fillet or Chamfer by 3D edge anchors; returns critical-radius diagnostics on failure."""
     from pathlib import Path
     from .tools import fillet_chamfer
 
@@ -1474,6 +1480,7 @@ def freecad_fillet_chamfer(
         size_mm,
         size2_mm=size2_mm,
         edge_kind=edge_kind,
+        allow_critical_radius_backoff=allow_critical_radius_backoff,
         name=name,
         body=body,
         expect=expect,
@@ -1487,10 +1494,12 @@ def freecad_fillet_chamfer(
 def freecad_sweep_or_shell(
     ctx: Context,
     fcstd_path: str,
-    kind: Literal["pipe", "thickness"],
+    kind: Literal["pipe", "sweep", "thickness"],
     profile_sketch: str | None = None,
     spine_sketch: str | None = None,
     frenet: bool = False,
+    solid: bool = True,
+    boolean_op: str = "none",
     remove_face_near_mm: list[list[float]] | None = None,
     thickness_mm: float | None = None,
     inward: bool = True,
@@ -1500,7 +1509,7 @@ def freecad_sweep_or_shell(
     output_fcstd: str | None = None,
     timeout: PositiveTimeout = 90.0,
 ) -> ToolResponse:
-    """Add a PartDesign::AdditivePipe sweep or PartDesign::Thickness shell with verification."""
+    """Add a PartDesign::AdditivePipe, Part::Sweep (helix/concentric ring supported), or Thickness shell."""
     from pathlib import Path
     from .tools import sweep_or_shell
 
@@ -1510,6 +1519,8 @@ def freecad_sweep_or_shell(
         profile_sketch=profile_sketch,
         spine_sketch=spine_sketch,
         frenet=frenet,
+        solid=solid,
+        boolean_op=boolean_op,
         remove_face_near_mm=remove_face_near_mm,
         thickness_mm=thickness_mm,
         inward=inward,
@@ -1517,6 +1528,99 @@ def freecad_sweep_or_shell(
         body=body,
         expect=expect,
         output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_mirror(
+    ctx: Context,
+    fcstd_path: str,
+    features: list[str] | None = None,
+    plane: str = "XY_Plane",
+    mode: str = "body",
+    merge: bool = True,
+    target_object: str | None = None,
+    name: str = "Mirrored",
+    body: str | None = None,
+    expect: dict[str, Any] | None = None,
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Mirror PartDesign features (advancing body.Tip) or a solid object across a datum plane."""
+    from pathlib import Path
+    from .tools import mirror
+
+    return _parametric_reply(mirror(
+        Path(fcstd_path),
+        features=features,
+        plane=plane,
+        mode=mode,
+        merge=merge,
+        target_object=target_object,
+        name=name,
+        body=body,
+        expect=expect,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_helix(
+    ctx: Context,
+    fcstd_path: str,
+    pitch_mm: float,
+    height_mm: float,
+    radius_mm: float,
+    left_handed: bool = False,
+    start_angle_deg: float = 0.0,
+    origin_mm: list[float] | None = None,
+    axis: list[float] | None = None,
+    name: str = "Helix",
+    output_fcstd: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Create a native Part::Helix curve path with optional start angle, handedness, origin, and axis."""
+    from pathlib import Path
+    from .tools import helix
+
+    return _parametric_reply(helix(
+        Path(fcstd_path),
+        pitch_mm,
+        height_mm,
+        radius_mm,
+        left_handed=left_handed,
+        start_angle_deg=start_angle_deg,
+        origin_mm=origin_mm,
+        axis=axis,
+        name=name,
+        output_fcstd=Path(output_fcstd) if output_fcstd else None,
+        freecadcmd=_detect_server_freecadcmd(),
+        timeout=timeout,
+    ))
+
+
+@tool
+def freecad_export_model(
+    ctx: Context,
+    fcstd_path: str,
+    output_path: str,
+    fmt: Literal["step", "stl"] = "step",
+    body: str | None = None,
+    timeout: PositiveTimeout = 60.0,
+) -> ToolResponse:
+    """Export a .FCStd Body or solid object to STEP or STL via isolated headless FreeCADCmd."""
+    from pathlib import Path
+    from .tools import export_model
+
+    return _parametric_reply(export_model(
+        Path(fcstd_path),
+        Path(output_path),
+        fmt=fmt,
+        body=body,
         freecadcmd=_detect_server_freecadcmd(),
         timeout=timeout,
     ))
@@ -1554,7 +1658,13 @@ def freecad_build_parametric_part(
     dry_run: bool = False,
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Build a complete parametric PartDesign part from structured steps with assertions and dry_run."""
+    """Build a parametric part from structured steps with assertions and dry_run.
+
+    Supported ops: create_body, create_sketch (kind/type: rectangle, circle, line, polyline,
+    arc, arc_3point, slot, polygon, bspline), pad (length/up_to_next), pocket (length/through_all/up_to_next),
+    revolve, groove, hole, fillet (allow_critical_radius_backoff), chamfer, pipe, sweep, helix, mirror,
+    thickness, polar_pattern, linear_pattern, export_step, export_stl.
+    """
     from pathlib import Path
     from .tools import build_parametric_part
 
@@ -1575,16 +1685,18 @@ def freecad_assemble_parts(
     ctx: Context,
     output_fcstd: str,
     parts: list[dict[str, Any]],
+    mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Assemble multiple .FCStd parts with explicit placements and pairwise solid clash detection."""
+    """Assemble .FCStd parts (translation_mm/rotation_deg/rotation_rows or transform_13), store mates metadata, and check pairwise clashes."""
     from pathlib import Path
     from .tools import assemble_parts
 
     return _parametric_reply(assemble_parts(
         Path(output_fcstd),
         parts,
+        mates=mates,
         clash_tol_mm3=clash_tol_mm3,
         freecadcmd=_detect_server_freecadcmd(),
         timeout=timeout,

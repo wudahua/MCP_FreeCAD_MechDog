@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..headless import detect_freecadcmd, run_headless
+from ..headless import classify_kernel_crash, detect_freecadcmd, run_headless
 from .adapter import evaluate
 from .baseline import compare_against_baseline
 
@@ -83,13 +83,17 @@ def compile_ir_graph(
         )
         run = run_headless(snippet, timeout, cmd)
         if not run.get("success") or not res_path.is_file():
-            return {
+            err_payload: dict[str, Any] = {
                 "ok": False,
                 "native_called": True,
                 "error": run.get("error") or "worker did not produce result JSON",
                 "output": run.get("output", ""),
                 "returncode": run.get("returncode"),
             }
+            crash = classify_kernel_crash(run.get("returncode"), run.get("output", ""))
+            if crash is not None:
+                err_payload.update(crash)
+            return err_payload
         data = json.loads(res_path.read_text(encoding="utf-8"))
         data["native_called"] = True
         data["warnings"] = check["warnings"]
