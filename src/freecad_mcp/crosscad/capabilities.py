@@ -35,17 +35,17 @@ L3_IMPLEMENTED_PART_NODES: frozenset[str] = frozenset({
     "combine",
     "cosmetic_thread",
     "surface_planar",
+    "surface_extrude",
     "surface_cut",
     "surface_sweep",
     "surface_offset",
+    "knit_surface",
     "trim_surface",
     "thicken",
 })
 
 L3_UNIMPLEMENTED_PART_NODES: frozenset[str] = frozenset({
-    "surface_extrude",
     "surface_loft",
-    "knit_surface",
     "surface_revolve",
     "surface_fill",
     "curve_pattern",

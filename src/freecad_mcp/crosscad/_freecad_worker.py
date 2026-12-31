@@ -572,6 +572,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
     feature_tools: dict[str, tuple[str, list[Part.Shape]]] = {}
     metadata_notes: list[dict[str, Any]] = []
     active_solid: Part.Shape | None = None
+    last_surface_id: str | None = None
 
     for node in nodes:
         if not isinstance(node, dict):
@@ -757,7 +758,37 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             wires, frame = sketches[sk_id]
             _, _, _, normal = frame
             face = _face_from_wires(wires)
+            u0, u1, v0, v1 = face.ParameterRange
+            fn = face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+            if _v_dot((fn.x, fn.y, fn.z), normal) < 0.0:
+                face.reverse()
             surfaces[nid] = (face, normal)
+            last_surface_id = nid
+
+        elif ntype == "surface_extrude":
+            sk_id = str(node["sketch"])
+            wires, frame = sketches[sk_id]
+            direction = _resolve_extrude_dir(node, nodes_by_id[sk_id], basis)
+            depth_mm = float(node["depth"]) * M_TO_MM
+            end_cond = str(node.get("end") or node.get("end_condition") or "blind")
+            ext_vec = _to_vec(_v_scale(direction, depth_mm))
+            ext_faces: list[Part.Face] = []
+            for w in wires:
+                src_w = w.copy()
+                if end_cond == "mid_plane":
+                    src_w.translate(_to_vec(_v_scale(direction, -0.5 * depth_mm)))
+                ext_shape = src_w.extrude(ext_vec)
+                ext_faces.extend(list(ext_shape.Faces))
+            if not ext_faces:
+                raise ValueError(f"surface_extrude {nid!r} produced no faces")
+            if len(ext_faces) == 1:
+                surf_shape: Part.Shape = ext_faces[0]
+            else:
+                comp = Part.makeCompound(ext_faces)
+                comp.sewShape(1e-4)
+                surf_shape = comp.Shells[0] if len(comp.Shells) == 1 else comp
+            surfaces[nid] = (surf_shape, frame[3])
+            last_surface_id = nid
 
         elif ntype == "surface_cut":
             if active_solid is None:
@@ -779,6 +810,7 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             path_wire = _ordered_path_wire(path_wires)
             shell = path_wire.makePipeShell(prof_wires, False, True)
             surfaces[nid] = (shell, (0.0, 0.0, 1.0))
+            last_surface_id = nid
 
         elif ntype == "surface_offset":
             has_rev = "reversed" in node and node["reversed"] is not None
@@ -791,7 +823,77 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             dist_mm = float(node["distance"]) * M_TO_MM
             signed_dist_mm = -dist_mm if rev else dist_mm
             off = surf.makeOffsetShape(signed_dist_mm, 1e-4, fill=False)
+            if len(off.Faces) == 1 and "plane" in type(off.Faces[0].Surface).__name__.lower():
+                of = off.Faces[0]
+                ou0, ou1, ov0, ov1 = of.ParameterRange
+                on = of.normalAt(0.5 * (ou0 + ou1), 0.5 * (ov0 + ov1))
+                if _v_dot((on.x, on.y, on.z), surf_norm) < 0.0:
+                    off.reverse()
             surfaces[nid] = (off, surf_norm)
+            last_surface_id = nid
+
+        elif ntype == "knit_surface":
+            surf_ids = [str(s) for s in (node.get("surfaces") or [])]
+            if not surf_ids:
+                raise ValueError(f"knit_surface {nid!r} requires at least one surface")
+            tol_mm = float(node.get("knit_tolerance", 1e-5)) * M_TO_MM
+            try_solid = bool(node.get("try_form_solid", node.get("create_solid", False)))
+            in_shapes = [surfaces[sid][0] for sid in surf_ids]
+            all_faces = [f for s in in_shapes for f in s.Faces]
+            if not all_faces:
+                raise ValueError(f"knit_surface {nid!r} input surfaces contain no faces")
+            n_in = len(in_shapes)
+            adj: dict[int, set[int]] = {i: set() for i in range(n_in)}
+            pair_dists: list[tuple[int, int, float]] = []
+            for i in range(n_in):
+                for j in range(i + 1, n_in):
+                    d_mm = float(in_shapes[i].distToShape(in_shapes[j])[0])
+                    pair_dists.append((i, j, d_mm))
+                    if d_mm <= tol_mm + 1e-9:
+                        adj[i].add(j)
+                        adj[j].add(i)
+            seen: set[int] = set()
+            stack = [0]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(adj[cur] - seen)
+            if len(seen) < n_in:
+                unconnected = [d for i, j, d in pair_dists if (i in seen) != (j in seen)]
+                min_gap_mm = min(unconnected) if unconnected else float("inf")
+                result_surf: Part.Shape = Part.makeCompound(all_faces)
+                metadata_notes.append({
+                    "node_id": nid,
+                    "kind": "knit_surface_fail_closed",
+                    "code": "GAP_EXT_PRECONDITION_FAILED",
+                    "knit_tolerance_mm": tol_mm,
+                    "measured_separation_mm": min_gap_mm,
+                    "message": (
+                        f"GAP_EXT_PRECONDITION_FAILED: measured separation "
+                        f"{min_gap_mm:.6f} mm exceeds {tol_mm:.6f} mm"
+                    ),
+                })
+            else:
+                comp = Part.makeCompound(all_faces)
+                comp.sewShape(tol_mm)
+                if len(comp.Shells) == 1:
+                    result_surf = comp.Shells[0]
+                elif len(comp.Faces) == 1:
+                    result_surf = comp.Faces[0]
+                else:
+                    result_surf = comp
+                if try_solid and result_surf.isClosed():
+                    try:
+                        solid = _solid_clean(Part.makeSolid(result_surf))
+                        if not solid.isNull() and solid.Volume > 0:
+                            bodies[nid] = solid
+                            active_solid = solid
+                    except Exception:
+                        pass
+            surfaces[nid] = (result_surf, surfaces[surf_ids[0]][1])
+            last_surface_id = nid
 
         elif ntype == "helix":
             pitch_mm = float(node["pitch"]) * M_TO_MM
@@ -1147,7 +1249,9 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             raise ValueError(f"Unsupported node type in L3 worker: {ntype!r} (id={nid!r})")
 
     if active_solid is None:
-        raise ValueError("Part IR produced no solid geometry")
+        if last_surface_id is not None and last_surface_id in surfaces:
+            return surfaces[last_surface_id][0], metadata_notes
+        raise ValueError("Part IR produced no solid or surface geometry")
     return active_solid, metadata_notes
 
 
@@ -1208,6 +1312,155 @@ def _collect_assembly_leaves(
                 notes.extend(part_notes)
         elif ntype == "mate":
             notes.append({"node_id": nid, "kind": "mate", "mate_type": node.get("mate_type")})
+
+
+def _clean_zero(v: float) -> float:
+    return 0.0 if abs(v) == 0.0 else float(v)
+
+
+def _measure_open_sheet_si(
+    shape: Part.Shape, *, source_shape: Part.Shape | None = None
+) -> dict[str, Any]:
+    """Measure SI open-sheet area, centroid, tight bbox, topology loops/components, and normals."""
+    solids = list(shape.Solids) if hasattr(shape, "Solids") else []
+    solid_count = len(solids)
+    faces = list(shape.Faces) if hasattr(shape, "Faces") else []
+    surface_area_m2 = _clean_zero(float(shape.Area) * 1e-6)
+    bb = shape.optimalBoundingBox()
+    tight_bbox_m = {
+        "min": [_clean_zero(float(bb.XMin) * 1e-3), _clean_zero(float(bb.YMin) * 1e-3), _clean_zero(float(bb.ZMin) * 1e-3)],
+        "max": [_clean_zero(float(bb.XMax) * 1e-3), _clean_zero(float(bb.YMax) * 1e-3), _clean_zero(float(bb.ZMax) * 1e-3)],
+    }
+
+    total_face_area = 0.0
+    cx = cy = cz = 0.0
+    weighted_n = [0.0, 0.0, 0.0]
+    face_normals: list[tuple[float, float, float]] = []
+    for f in faces:
+        fa = float(f.Area)
+        fc = f.CenterOfMass
+        total_face_area += fa
+        cx += fa * float(fc.x)
+        cy += fa * float(fc.y)
+        cz += fa * float(fc.z)
+        u0, u1, v0, v1 = f.ParameterRange
+        fn = f.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        fnu = _v_norm((float(fn.x), float(fn.y), float(fn.z)))
+        face_normals.append(fnu)
+        weighted_n[0] += fa * fnu[0]
+        weighted_n[1] += fa * fnu[1]
+        weighted_n[2] += fa * fnu[2]
+
+    if total_face_area > 0.0:
+        centroid_m = [
+            _clean_zero((cx / total_face_area) * 1e-3),
+            _clean_zero((cy / total_face_area) * 1e-3),
+            _clean_zero((cz / total_face_area) * 1e-3),
+        ]
+    else:
+        com = shape.CenterOfMass
+        centroid_m = [_clean_zero(float(com.x) * 1e-3), _clean_zero(float(com.y) * 1e-3), _clean_zero(float(com.z) * 1e-3)]
+
+    wn_len = math.sqrt(weighted_n[0] ** 2 + weighted_n[1] ** 2 + weighted_n[2] ** 2)
+    if wn_len > 1e-15:
+        avg_n = (weighted_n[0] / wn_len, weighted_n[1] / wn_len, weighted_n[2] / wn_len)
+    else:
+        avg_n = (0.0, 0.0, 1.0)
+    normal_dir = [_clean_zero(avg_n[0]), _clean_zero(avg_n[1]), _clean_zero(avg_n[2])]
+    max_normal_deg = 0.0
+    for fnu in face_normals:
+        dot_v = max(-1.0, min(1.0, _v_dot(fnu, avg_n)))
+        cross_len = math.sqrt(sum(c * c for c in _v_cross(fnu, avg_n)))
+        ang = math.degrees(math.atan2(cross_len, dot_v))
+        if ang > max_normal_deg:
+            max_normal_deg = ang
+    max_normal_deg = _clean_zero(max_normal_deg)
+
+    # Deduplicate topological edges across faces using OCCT isSame
+    unique_edges: list[Part.Edge] = []
+    edge_faces: list[set[int]] = []
+    for fi, f in enumerate(faces):
+        for e in f.Edges:
+            hit = None
+            for ei, ue in enumerate(unique_edges):
+                if e.isSame(ue):
+                    hit = ei
+                    break
+            if hit is None:
+                hit = len(unique_edges)
+                unique_edges.append(e)
+                edge_faces.append(set())
+            edge_faces[hit].add(fi)
+
+    # Connected components over faces sharing a unique edge
+    parent = list(range(len(faces)))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for fset in edge_faces:
+        if len(fset) >= 2:
+            flist = list(fset)
+            for k in range(1, len(flist)):
+                _union(flist[0], flist[k])
+    connected_components = len({_find(i) for i in range(len(faces))}) if faces else 0
+
+    # Boundary loops: connected components of free edges (shared by exactly 1 face)
+    # Strict endpoint tolerance (1e-5 mm = 1e-8 m) so a 0.02 mm gap stays strictly 2 loops.
+    free_edges = [unique_edges[ei] for ei, fset in enumerate(edge_faces) if len(fset) == 1]
+    n_free = len(free_edges)
+    free_endpoints = [
+        [v.Point for v in fe.Vertexes]
+        for fe in free_edges
+    ]
+    fe_parent = list(range(n_free))
+
+    def _fe_find(x: int) -> int:
+        while fe_parent[x] != x:
+            fe_parent[x] = fe_parent[fe_parent[x]]
+            x = fe_parent[x]
+        return x
+
+    for i in range(n_free):
+        for j in range(i + 1, n_free):
+            if any(p1.distanceToPoint(p2) <= 1e-5 for p1 in free_endpoints[i] for p2 in free_endpoints[j]):
+                ri, rj = _fe_find(i), _fe_find(j)
+                if ri != rj:
+                    fe_parent[rj] = ri
+    boundary_loops = len({_fe_find(i) for i in range(n_free)}) if n_free else 0
+
+    result: dict[str, Any] = {
+        "output_kind": "open_sheet",
+        "open_sheet": True,
+        "volume_m3": None,
+        "surface_area_m2": surface_area_m2,
+        "area_centroid_m": centroid_m,
+        "center_of_mass_m": list(centroid_m),
+        "tight_bbox_m": tight_bbox_m,
+        "bbox_is_conservative": False,
+        "solid_count": solid_count,
+        "boundary_loops": boundary_loops,
+        "connected_components": connected_components,
+        "normal_dir": normal_dir,
+        "max_normal_deg": max_normal_deg,
+        "normal_reversed": False,
+    }
+    if source_shape is not None and not source_shape.isNull():
+        src_m = _measure_open_sheet_si(source_shape, source_shape=None)
+        sc = src_m["area_centroid_m"]
+        sn = tuple(src_m["normal_dir"])
+        shift = _v_dot((centroid_m[0] - sc[0], centroid_m[1] - sc[1], centroid_m[2] - sc[2]), sn)
+        result["signed_shift_m"] = _clean_zero(shift)
+        result["source_area_m2"] = src_m["surface_area_m2"]
+    return result
 
 
 def _measure_solid_si(shape: Part.Shape) -> dict[str, Any]:
@@ -2556,31 +2809,40 @@ def _try_build_parametric_slotted_mount(doc: Any, graph: dict[str, Any]) -> tupl
     return body.Name, [{"node_id": str(sk_slot_n["id"]), "kind": "parametric_slotted_mount"}]
 
 
-def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
-    """Build associative open planar surface + offset (MVP-09)."""
+def _try_build_parametric_planar_sheet(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build associative bounded planar sheet (S01) with editable width/height constraints."""
     import Sketcher
 
     nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
-    if [n.get("type") for n in nodes] != ["sketch", "surface_planar", "surface_offset"]:
+    if [n.get("type") for n in nodes] != ["sketch", "surface_planar"]:
         return None
-    sk_n, sf_n, off_n = nodes
+    sk_n, sf_n = nodes
     prof = sk_n.get("profile") or []
     if len(prof) != 1 or prof[0].get("kind") != "rectangle":
         return None
+    frame = sk_n.get("frame") or {}
+    if tuple(round(float(x), 6) for x in frame.get("xdir", [1, 0, 0])) != (1.0, 0.0, 0.0):
+        return None
+    if tuple(round(float(x), 6) for x in frame.get("ydir", [0, 1, 0])) != (0.0, 1.0, 0.0):
+        return None
+    orig = frame.get("origin") or [0.0, 0.0, 0.0]
     w = float(prof[0]["width"]) * M_TO_MM
     h = float(prof[0]["height"]) * M_TO_MM
-    has_rev = "reversed" in off_n and off_n["reversed"] is not None
-    has_old = "reverse" in off_n and off_n["reverse"] is not None
-    if has_rev and has_old and bool(off_n["reversed"]) != bool(off_n["reverse"]):
-        raise ValueError(f"surface_offset {off_n.get('id')!r} has conflicting 'reversed' and 'reverse' flags")
-    rev = bool(off_n["reversed"] if has_rev else off_n.get("reverse", False))
-    dist_mm = float(off_n["distance"]) * M_TO_MM
-    signed_dist_mm = -dist_mm if rev else dist_mm
+    cx = float(prof[0].get("cx", 0.0)) * M_TO_MM
+    cy = float(prof[0].get("cy", 0.0)) * M_TO_MM
 
     sk = doc.addObject("Sketcher::SketchObject", str(sk_n["id"]))
-    sk.Placement = App.Placement()
+    sk.Placement = App.Placement(
+        App.Vector(float(orig[0]) * M_TO_MM, float(orig[1]) * M_TO_MM, float(orig[2]) * M_TO_MM),
+        App.Rotation(),
+    )
     hw, hh = w * 0.5, h * 0.5
-    pts = [App.Vector(-hw, -hh, 0), App.Vector(hw, -hh, 0), App.Vector(hw, hh, 0), App.Vector(-hw, hh, 0)]
+    pts = [
+        App.Vector(cx - hw, cy - hh, 0),
+        App.Vector(cx + hw, cy - hh, 0),
+        App.Vector(cx + hw, cy + hh, 0),
+        App.Vector(cx - hw, cy + hh, 0),
+    ]
     for i in range(4):
         sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
     for i in range(4):
@@ -2593,7 +2855,128 @@ def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tup
     sk.renameConstraint(cw, f"{sk_n['id']}__width")
     ch = sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, h))
     sk.renameConstraint(ch, f"{sk_n['id']}__height")
-    sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+    if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+        sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+    else:
+        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, cx - hw))
+        sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 1, cy - hh))
+
+    sf = doc.addObject("Part::Face", str(sf_n["id"]))
+    sf.Sources = [sk]
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = sf.Name
+    meta["crosscad_parametric_mode"] = "open_surface"
+    doc.Meta = meta
+    return sf.Name, [{"node_id": str(sf_n["id"]), "kind": "parametric_planar_sheet"}]
+
+
+def _try_build_parametric_surface_extrude(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build associative open surface extrusion (S03) with editable depth constraint."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "surface_extrude"]:
+        return None
+    sk_n, ext_n = nodes
+    prof = sk_n.get("profile") or []
+    if len(prof) != 1 or prof[0].get("kind") != "line":
+        return None
+    frame = sk_n.get("frame") or {}
+    if tuple(round(float(x), 6) for x in frame.get("xdir", [1, 0, 0])) != (1.0, 0.0, 0.0):
+        return None
+    if tuple(round(float(x), 6) for x in frame.get("ydir", [0, 1, 0])) != (0.0, 1.0, 0.0):
+        return None
+    orig = frame.get("origin") or [0.0, 0.0, 0.0]
+    p = prof[0]
+    p1 = App.Vector(float(p["x1"]) * M_TO_MM, float(p["y1"]) * M_TO_MM, 0.0)
+    p2 = App.Vector(float(p["x2"]) * M_TO_MM, float(p["y2"]) * M_TO_MM, 0.0)
+    basis = str(graph.get("extrude_direction_basis", "sketch_frame"))
+    ext_dir = _resolve_extrude_dir(ext_n, sk_n, basis)
+    depth_mm = float(ext_n["depth"]) * M_TO_MM
+
+    sk = doc.addObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk.Placement = App.Placement(
+        App.Vector(float(orig[0]) * M_TO_MM, float(orig[1]) * M_TO_MM, float(orig[2]) * M_TO_MM),
+        App.Rotation(),
+    )
+    sk.addGeometry(Part.LineSegment(p1, p2), False)
+    if abs(p1.y) < 1e-6 and abs(p2.y) < 1e-6:
+        sk.addConstraint(Sketcher.Constraint("PointOnObject", 0, 1, -1))
+        sk.addConstraint(Sketcher.Constraint("PointOnObject", 0, 2, -1))
+        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, p1.x))
+    else:
+        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, p1.x))
+        sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 1, p1.y))
+    cl = sk.addConstraint(Sketcher.Constraint("Distance", 0, 1, 0, 2, p1.distanceToPoint(p2)))
+    sk.renameConstraint(cl, f"{sk_n['id']}__length")
+
+    ext = doc.addObject("Part::Extrusion", str(ext_n["id"]))
+    ext.Base = sk
+    ext.DirMode = "Custom"
+    ext.Dir = _to_vec(ext_dir)
+    ext.LengthFwd = depth_mm
+    ext.LengthRev = 0.0
+    ext.Solid = False
+    doc.recompute()
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = ext.Name
+    meta["crosscad_parametric_mode"] = "open_surface"
+    doc.Meta = meta
+    return ext.Name, [{"node_id": str(ext_n["id"]), "kind": "parametric_surface_extrude"}]
+
+
+def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build associative open planar surface + offset (MVP-09, S02a, S02b)."""
+    import Sketcher
+
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if [n.get("type") for n in nodes] != ["sketch", "surface_planar", "surface_offset"]:
+        return None
+    sk_n, sf_n, off_n = nodes
+    prof = sk_n.get("profile") or []
+    if len(prof) != 1 or prof[0].get("kind") != "rectangle":
+        return None
+    w = float(prof[0]["width"]) * M_TO_MM
+    h = float(prof[0]["height"]) * M_TO_MM
+    cx = float(prof[0].get("cx", 0.0)) * M_TO_MM
+    cy = float(prof[0].get("cy", 0.0)) * M_TO_MM
+    has_rev = "reversed" in off_n and off_n["reversed"] is not None
+    has_old = "reverse" in off_n and off_n["reverse"] is not None
+    if has_rev and has_old and bool(off_n["reversed"]) != bool(off_n["reverse"]):
+        raise ValueError(f"surface_offset {off_n.get('id')!r} has conflicting 'reversed' and 'reverse' flags")
+    rev = bool(off_n["reversed"] if has_rev else off_n.get("reverse", False))
+    dist_mm = float(off_n["distance"]) * M_TO_MM
+    signed_dist_mm = -dist_mm if rev else dist_mm
+
+    sk = doc.addObject("Sketcher::SketchObject", str(sk_n["id"]))
+    sk.Placement = App.Placement()
+    hw, hh = w * 0.5, h * 0.5
+    pts = [
+        App.Vector(cx - hw, cy - hh, 0),
+        App.Vector(cx + hw, cy - hh, 0),
+        App.Vector(cx + hw, cy + hh, 0),
+        App.Vector(cx - hw, cy + hh, 0),
+    ]
+    for i in range(4):
+        sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+    for i in range(4):
+        sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 1))
+    sk.addConstraint(Sketcher.Constraint("Horizontal", 2))
+    sk.addConstraint(Sketcher.Constraint("Vertical", 3))
+    cw = sk.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, w))
+    sk.renameConstraint(cw, f"{sk_n['id']}__width")
+    ch = sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, h))
+    sk.renameConstraint(ch, f"{sk_n['id']}__height")
+    if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+        sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
+    else:
+        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, cx - hw))
+        sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 1, cy - hh))
 
     sf = doc.addObject("Part::Face", str(sf_n["id"]))
     sf.Sources = [sk]
@@ -2606,6 +2989,8 @@ def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tup
 
     meta = dict(doc.Meta)
     meta["crosscad_result_object"] = off.Name
+    meta["crosscad_source_surface"] = sf.Name
+    meta["crosscad_offset_reversed"] = "true" if rev else "false"
     meta["crosscad_parametric_mode"] = "open_surface"
     doc.Meta = meta
     return off.Name, [{"node_id": str(off_n["id"]), "kind": "parametric_surface_offset"}]
@@ -2717,12 +3102,26 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
                     "value_m": val_mm * 1e-3,
                 })
             elif not bool(getattr(obj, "Fill", False)):
-                val_mm = float(obj.Value)
+                raw_mm = float(obj.Value)
+                sign = -1.0 if raw_mm < 0.0 else 1.0
+                val_mm = abs(raw_mm)
                 params.append({
                     "canonical": f"{obj.Name}.distance",
                     "object_name": obj.Name,
-                    "kind": "feature_length",
+                    "kind": "offset_signed_distance",
                     "property": "Value",
+                    "sign": sign,
+                    "value_mm": val_mm,
+                    "value_m": val_mm * 1e-3,
+                })
+        elif tid == "Part::Extrusion":
+            if not bool(getattr(obj, "Solid", False)) and not obj.Name.endswith("_tool"):
+                val_mm = float(obj.LengthFwd.Value)
+                params.append({
+                    "canonical": f"{obj.Name}.depth",
+                    "object_name": obj.Name,
+                    "kind": "feature_length",
+                    "property": "LengthFwd",
                     "value_mm": val_mm,
                     "value_m": val_mm * 1e-3,
                 })
@@ -2759,6 +3158,11 @@ def _match_editable_param(params: list[dict[str, Any]], query: str) -> list[dict
     exact = [p for p in params if p["canonical"] == q or p.get("constraint_name") == q]
     if exact:
         return exact
+    if ".profile[0]." in q:
+        norm_q = q.replace(".profile[0].", ".")
+        exact_norm = [p for p in params if p["canonical"] == norm_q]
+        if exact_norm:
+            return exact_norm
     prop_match = [
         p for p in params
         if p.get("property") == q or p["canonical"].endswith(f".{q}") or p.get("object_name") == q
@@ -2882,6 +3286,8 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             setattr(obj, target["property"], math.degrees(requested_m))
         elif target["kind"] == "offset_half_thickness":
             obj.Value = -requested_mm
+        elif target["kind"] == "offset_signed_distance":
+            obj.Value = float(target["sign"]) * requested_mm
         elif target["kind"] == "spreadsheet_param":
             unit = target.get("unit", "mm")
             if unit == "mm":
@@ -2968,19 +3374,18 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             interference_volume_m3 = ov
             local_feats = {"body_count": len(comp_objs), "cylindrical_faces": []}
         elif pmode == "open_surface":
-            bb = r_obj.Shape.optimalBoundingBox()
-            baseline = {
-                "units": "meters",
-                "density_kg_m3": DENSITY_KG_M3,
-                "volume_m3": None,
-                "surface_area_m2": float(r_obj.Shape.Area) * 1e-6,
+            src_surf_name = reloaded.Meta.get("crosscad_source_surface")
+            src_obj = reloaded.getObject(src_surf_name) if src_surf_name else None
+            src_shape = src_obj.Shape if src_obj is not None and not src_obj.Shape.isNull() else None
+            sheet_m = _measure_open_sheet_si(r_obj.Shape, source_shape=src_shape)
+            baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **sheet_m}
+            local_feats = {
+                "body_count": sheet_m["solid_count"],
                 "open_sheet": True,
-                "tight_bbox_m": {
-                    "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
-                    "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
-                },
+                "boundary_loops": sheet_m["boundary_loops"],
+                "connected_components": sheet_m["connected_components"],
+                "cylindrical_faces": [],
             }
-            local_feats = {"body_count": 0, "open_sheet": True, "cylindrical_faces": []}
         else:
             baseline = {"units": "meters", "density_kg_m3": DENSITY_KG_M3, **_measure_solid_si(r_obj.Shape)}
             local_feats = _extract_local_features(r_obj.Shape)
@@ -3258,6 +3663,10 @@ def run_job(job_path: str) -> None:
             if built is None:
                 built = _try_build_parametric_slotted_mount(doc, graph)
             if built is None:
+                built = _try_build_parametric_planar_sheet(doc, graph)
+            if built is None:
+                built = _try_build_parametric_surface_extrude(doc, graph)
+            if built is None:
                 built = _try_build_parametric_surface_offset(doc, graph)
             if built is not None:
                 res_name, metadata_notes = built
@@ -3283,22 +3692,39 @@ def run_job(job_path: str) -> None:
     try:
         component_baselines: list[dict[str, Any]] = []
         local_features: dict[str, Any] | None = None
+        open_sheet_metrics: dict[str, Any] | None = None
+        is_open_sheet = False
         for name in object_names:
             obj = reloaded.getObject(name)
             if obj is None or obj.Shape is None or obj.Shape.isNull():
                 raise RuntimeError(f"final_reload missing solid object {name!r}")
-            if parametric_mode == "open_surface":
-                bb = obj.Shape.optimalBoundingBox()
-                component_baselines.append({
-                    "volume_m3": None,
-                    "surface_area_m2": float(obj.Shape.Area) * 1e-6,
+            obj_is_open = (not is_asm) and (
+                parametric_mode == "open_surface"
+                or (len(obj.Shape.Solids) == 0 and len(obj.Shape.Faces) > 0)
+            )
+            if obj_is_open:
+                is_open_sheet = True
+                src_surf_name = reloaded.Meta.get("crosscad_source_surface")
+                src_obj = reloaded.getObject(src_surf_name) if src_surf_name else None
+                src_shape = src_obj.Shape if src_obj is not None and not src_obj.Shape.isNull() else None
+                sheet_m = _measure_open_sheet_si(obj.Shape, source_shape=src_shape)
+                component_baselines.append(sheet_m)
+                open_sheet_metrics = {
+                    "solid_count": sheet_m["solid_count"],
+                    "boundary_loops": sheet_m["boundary_loops"],
+                    "connected_components": sheet_m["connected_components"],
+                    "max_normal_deg": sheet_m["max_normal_deg"],
+                    "normal_reversed": sheet_m["normal_reversed"],
+                }
+                if "signed_shift_m" in sheet_m:
+                    open_sheet_metrics["signed_shift_m"] = sheet_m["signed_shift_m"]
+                local_features = {
+                    "body_count": sheet_m["solid_count"],
                     "open_sheet": True,
-                    "tight_bbox_m": {
-                        "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
-                        "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
-                    },
-                })
-                local_features = {"body_count": 0, "open_sheet": True, "cylindrical_faces": []}
+                    "boundary_loops": sheet_m["boundary_loops"],
+                    "connected_components": sheet_m["connected_components"],
+                    "cylindrical_faces": [],
+                }
             else:
                 component_baselines.append(_measure_solid_si(obj.Shape))
                 if len(object_names) == 1:
@@ -3311,7 +3737,7 @@ def run_job(job_path: str) -> None:
             }
         else:
             baseline = _combine_si(component_baselines)
-        output_kind = "assembly" if is_asm else ("open_sheet" if parametric_mode == "open_surface" else "solid")
+        output_kind = "assembly" if is_asm else ("open_sheet" if is_open_sheet else "solid")
         writable_parameters = [p["canonical"] for p in _collect_editable_params(reloaded)]
         transfer_tier = "feature" if (parametric_mode != "brep" and writable_parameters) else "brep"
         payload = {
@@ -3330,6 +3756,8 @@ def run_job(job_path: str) -> None:
             "freecad_version": ".".join(App.Version()[:3]),
             "occt_version": Part.OCC_VERSION,
         }
+        if open_sheet_metrics is not None:
+            payload["open_sheet_metrics"] = open_sheet_metrics
         out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         App.closeDocument(reloaded.Name)

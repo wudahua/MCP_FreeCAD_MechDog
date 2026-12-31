@@ -354,6 +354,32 @@ def _plan_node(
             "angle_deg": float(node.get("angle_deg", 360.0)),
         }, gaps, warnings
 
+    if ntype == "surface_extrude":
+        sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
+        direction, dir_warnings = resolve_extrude_direction(node, sketch_node, basis)
+        warnings.extend(dir_warnings)
+        step = {
+            "node_id": nid,
+            "type": ntype,
+            "backend": "Part::Extrusion",
+            "direction": direction,
+            "end": node.get("end", "blind"),
+        }
+        if isinstance(node.get("depth"), (int, float)):
+            step["depth_mm"] = _m_to_mm(node["depth"])
+        return step, gaps, warnings
+
+    if ntype == "knit_surface":
+        tol_m = float(node.get("knit_tolerance", 1e-5))
+        return {
+            "node_id": nid,
+            "type": ntype,
+            "backend": "Part::Shell",
+            "surfaces": list(node.get("surfaces") or []),
+            "knit_tolerance_mm": _m_to_mm(tol_m),
+            "try_form_solid": bool(node.get("try_form_solid", node.get("create_solid", False))),
+        }, gaps, warnings
+
     if ntype == "surface_cut":
         return {
             "node_id": nid,

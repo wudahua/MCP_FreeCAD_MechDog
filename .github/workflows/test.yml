@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: wudahua/CrossCAD-IR
-          ref: v1.4.1
+          ref: v1.4.2
           path: .crosscad_cache/CrossCAD-IR-main
       - uses: astral-sh/setup-uv@v6
         with:
@@ -97,7 +97,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: wudahua/CrossCAD-IR
-          ref: v1.4.1
+          ref: v1.4.2
           path: .crosscad_cache/CrossCAD-IR-main
       - uses: astral-sh/setup-uv@v6
         with:

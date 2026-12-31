@@ -128,6 +128,13 @@ def compare_against_baseline(
     *,
     tier: str = "core_strict",
     approximated: bool = False,
+    output_kind: str | None = None,
 ) -> dict[str, Any]:
     """Compare measured SI baseline against expected baseline using CrossCAD-IR."""
-    return cx_baseline.compare(expected, actual, tier=tier, approximated=approximated)
+    return cx_baseline.compare(
+        expected,
+        actual,
+        tier=tier,
+        approximated=approximated,
+        output_kind=output_kind,
+    )

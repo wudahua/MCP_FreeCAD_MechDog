@@ -400,3 +400,99 @@ def test_surface_offset_reversed_sign_and_compile_disclosure(tmp_path: Path) -> 
     assert r_brep["parametric_mode"] == "brep"
     assert r_brep["transfer_tier"] == "brep"
     assert r_brep["writable_parameters"] == []
+
+
+def test_phase65_open_sheet_pilot_l3_and_l4(tmp_path: Path) -> None:
+    """Phase 6.5: S01/S02a/S02b/S03/S06a/S06b open-sheet L3 reload + L4 stateless edits."""
+    from freecad_mcp.crosscad.baseline import compare_against_baseline
+    from freecad_mcp.crosscad.l4_edit import l4_edit_parameter
+
+    cases_dir = (
+        Path(__file__).resolve().parents[1]
+        / ".crosscad_cache"
+        / "CrossCAD-IR-main"
+        / "trials"
+        / "surface_open_sheet_pilot"
+        / "cases"
+    )
+    if not cases_dir.is_dir():
+        pytest.skip("CrossCAD-IR-main open-sheet pilot fixtures not present")
+
+    slugs = [
+        "s01_planar_sheet",
+        "s02a_offset_pos5",
+        "s02b_offset_neg5",
+        "s03_open_extrude_sheet",
+        "s06a_knit_two_sheets_zero_gap",
+        "s06b_knit_gap_0p02_fail_closed",
+    ]
+    fcstd_paths: dict[str, Path] = {}
+    for slug in slugs:
+        ir_doc = json.loads((cases_dir / f"{slug}.ir.json").read_text(encoding="utf-8"))
+        expected = json.loads((cases_dir / f"{slug}.baseline.json").read_text(encoding="utf-8"))
+        fc_path = tmp_path / f"{slug}.FCStd"
+        res = compile_ir_graph(ir_doc, fc_path, freecadcmd=COMMAND)
+        assert res["ok"], f"{slug}: {res}"
+        assert res["verify_mode"] == "final_reload"
+        assert res["output_kind"] == "open_sheet", f"{slug}: {res}"
+        assert res["open_sheet_metrics"]["solid_count"] == 0
+        assert res["baseline"]["area_centroid_m"] == res["baseline"]["center_of_mass_m"]
+        cmp_res = compare_against_baseline(expected, res["baseline"], output_kind="open_sheet")
+        assert cmp_res["verdict"] == "PASS_CORE_STRICT", f"{slug}: {cmp_res} | actual={res['baseline']}"
+        if slug == "s06b_knit_gap_0p02_fail_closed":
+            codes = {n.get("code") for n in res["metadata_notes"]}
+            assert "GAP_EXT_PRECONDITION_FAILED" in codes, res["metadata_notes"]
+            assert res["open_sheet_metrics"]["boundary_loops"] == 2
+            assert res["open_sheet_metrics"]["connected_components"] == 2
+        if slug == "s06a_knit_two_sheets_zero_gap":
+            assert res["open_sheet_metrics"]["boundary_loops"] == 1
+            assert res["open_sheet_metrics"]["connected_components"] == 1
+        fcstd_paths[slug] = fc_path
+
+    # L4 stateless edits (6/6)
+    e_s01 = l4_edit_parameter(
+        fcstd_paths["s01_planar_sheet"],
+        "sk_rect.profile[0].width",
+        0.06,
+        expected_before_m=0.04,
+        output_fcstd=tmp_path / "s01_step1.FCStd",
+        freecadcmd=COMMAND,
+    )
+    assert e_s01["ok"] and e_s01["saved_reloaded"] and e_s01["previous_file_preserved"], e_s01
+    assert math.isclose(e_s01["baseline"]["surface_area_m2"], 0.0012, rel_tol=1e-6)
+
+    for slug, exp_shift in (("s02a_offset_pos5", 0.012), ("s02b_offset_neg5", -0.012)):
+        s1_fc = tmp_path / f"{slug}_step1.FCStd"
+        e1 = l4_edit_parameter(
+            fcstd_paths[slug],
+            "sf_off.distance",
+            0.012,
+            expected_before_m=0.005,
+            output_fcstd=s1_fc,
+            freecadcmd=COMMAND,
+        )
+        assert e1["ok"] and e1["saved_reloaded"] and e1["previous_file_preserved"], (slug, e1)
+        assert math.isclose(e1["baseline"]["signed_shift_m"], exp_shift, abs_tol=1e-6), (slug, e1["baseline"])
+
+        e2 = l4_edit_parameter(
+            s1_fc,
+            "sk_rect.profile[0].width",
+            0.06,
+            expected_before_m=0.04,
+            output_fcstd=tmp_path / f"{slug}_step2.FCStd",
+            freecadcmd=COMMAND,
+        )
+        assert e2["ok"] and e2["saved_reloaded"] and e2["previous_file_preserved"], (slug, e2)
+        assert math.isclose(e2["baseline"]["surface_area_m2"], 0.0012, rel_tol=1e-6), (slug, e2["baseline"])
+        assert math.isclose(e2["baseline"]["signed_shift_m"], exp_shift, abs_tol=1e-6), (slug, e2["baseline"])
+
+    e_s03 = l4_edit_parameter(
+        fcstd_paths["s03_open_extrude_sheet"],
+        "sf_ext.depth",
+        0.03,
+        expected_before_m=0.02,
+        output_fcstd=tmp_path / "s03_step1.FCStd",
+        freecadcmd=COMMAND,
+    )
+    assert e_s03["ok"] and e_s03["saved_reloaded"] and e_s03["previous_file_preserved"], e_s03
+    assert math.isclose(e_s03["baseline"]["surface_area_m2"], 0.0012, rel_tol=1e-6)

@@ -69,9 +69,7 @@ def test_adapter_reports_gap_for_unimplemented_surface_nodes() -> None:
     sf1 = {"id": "sf1", "type": "surface_planar", "sketch": "sk1"}
     sf2 = {"id": "sf2", "type": "surface_planar", "sketch": "sk2"}
     cases = [
-        ("surface_extrude", [sk, {"id": "se1", "type": "surface_extrude", "sketch": "sk1", "depth": 0.02}]),
         ("surface_loft", [sk, sk2, {"id": "sl1", "type": "surface_loft", "profiles": ["sk1", "sk2"]}]),
-        ("knit_surface", [sk, sk2, sf1, sf2, {"id": "ks1", "type": "knit_surface", "surfaces": ["sf1", "sf2"]}]),
         ("surface_fill", [sk, {"id": "sf1", "type": "surface_fill", "boundary": ["sk1"]}]),
         ("surface_revolve", [sk, {"id": "sr1", "type": "surface_revolve", "sketch": "sk1", "angle": 6.283185307179586, "axis": {"x1": 0, "y1": 0, "x2": 0, "y2": 1}}]),
     ]
@@ -158,6 +156,36 @@ def test_adapter_pr110_surface_guardrails() -> None:
     }
     res_l = evaluate(g_loft, level="L2")
     assert "GAP_EXT_PRECONDITION_FAILED" in {g["code"] for g in res_l["gaps"]} or "CROSSCAD_PROFILE_INVALID" in res_l["codes"]
+
+
+def test_adapter_open_sheet_pilot_6_cases_l1_l2() -> None:
+    cases_dir = (
+        REPO_ROOT
+        / ".crosscad_cache"
+        / "CrossCAD-IR-main"
+        / "trials"
+        / "surface_open_sheet_pilot"
+        / "cases"
+    )
+    if not cases_dir.is_dir():
+        return
+    slugs = [
+        "s01_planar_sheet",
+        "s02a_offset_pos5",
+        "s02b_offset_neg5",
+        "s03_open_extrude_sheet",
+        "s06a_knit_two_sheets_zero_gap",
+        "s06b_knit_gap_0p02_fail_closed",
+    ]
+    for slug in slugs:
+        ir_doc = json.loads((cases_dir / f"{slug}.ir.json").read_text(encoding="utf-8"))
+        for lv in ("L1", "L2"):
+            r = evaluate(ir_doc, level=lv)
+            assert r["native_called"] is False
+            assert r["accepted"] is True, f"{slug} {lv}: {r}"
+        r2 = evaluate(ir_doc, level="L2")
+        assert r2["compiled"] is True, f"{slug}: {r2}"
+        assert r2["gaps"] == [], f"{slug}: {r2}"
 
 
 def test_adapter_never_imports_freecad_and_conformance_58() -> None:

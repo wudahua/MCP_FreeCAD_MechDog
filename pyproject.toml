@@ -17,7 +17,7 @@ dependencies = [
     "pyjwt>=2.15.0",
     "pydantic>=2.11,<3",
     "validators>=0.34.0",
-    "crosscad-ir @ https://github.com/wudahua/CrossCAD-IR/releases/download/v1.4.1/crosscad_ir-1.4.1-py3-none-any.whl",
+    "crosscad-ir @ https://github.com/wudahua/CrossCAD-IR/releases/download/v1.4.2/crosscad_ir-1.4.2-py3-none-any.whl",
 ]
 
 [project.urls]
