@@ -132,7 +132,8 @@ def test_thicken_both_doubles_thickness() -> None:
     assert th_step["total_thickness_mm"] == 4.0
 
 
-def test_surface_revolve_with_axis_compiles_without_gap() -> None:
+def test_surface_revolve_with_axis_reports_l3_unimplemented_gap() -> None:
+    """Shared capability table: surface_revolve is not yet in the FreeCAD L3 worker."""
     graph = {
         "schema_version": "crosscad-ir/1.3",
         "profile_version": "1.3.0",
@@ -155,9 +156,9 @@ def test_surface_revolve_with_axis_compiles_without_gap() -> None:
     }
     res = adapter.evaluate(graph, level="L2")
     assert res["accepted"] is True
-    assert res["compiled"] is True
-    assert res["gaps"] == []
-    assert res["plan_steps"][1]["backend"] == "Part.Face.revolve"
+    assert res["compiled"] is False
+    assert {g["code"] for g in res["gaps"]} == {"GAP_EXT_PRECONDITION_FAILED"}
+    assert "not yet implemented" in res["gaps"][0]["message"]
 
 
 @pytest.mark.skipif(not MANIFEST_PATH.is_file(), reason="CrossCAD-IR v1.4.0 cache not present")
