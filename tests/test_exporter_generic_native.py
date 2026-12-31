@@ -317,6 +317,7 @@ sk2.AttachmentSupport = [(pad, f"Face{top_idx}")]
 sk2.MapMode = "FlatFace"
 sk2.addGeometry(Part.Circle(App.Vector(5, 0, 0), App.Vector(0, 0, 1), 4.0), False)
 pkt = doc.addObject("PartDesign::Pocket", "Pocket")
+pkt.BaseFeature = pad
 pkt.Profile = sk2
 pkt.Type = "Length"
 pkt.Length = 4.0
@@ -325,6 +326,7 @@ doc.recompute()
 v_fil = Part.Vertex(App.Vector(20, 12, 5))
 e_fil = min(range(1, len(pkt.Shape.Edges) + 1), key=lambda i: v_fil.distToShape(pkt.Shape.Edges[i - 1])[0])
 fil = doc.addObject("PartDesign::Fillet", "Fillet")
+fil.BaseFeature = pkt
 fil.Base = (pkt, [f"Edge{e_fil}"])
 fil.Radius = 2.0
 doc.recompute()
