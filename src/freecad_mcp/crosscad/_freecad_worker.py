@@ -781,10 +781,16 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
             surfaces[nid] = (shell, (0.0, 0.0, 1.0))
 
         elif ntype == "surface_offset":
+            has_rev = "reversed" in node and node["reversed"] is not None
+            has_old = "reverse" in node and node["reverse"] is not None
+            if has_rev and has_old and bool(node["reversed"]) != bool(node["reverse"]):
+                raise ValueError(f"surface_offset {nid!r} has conflicting 'reversed' and 'reverse' flags")
+            rev = bool(node["reversed"] if has_rev else node.get("reverse", False))
             sf_id = str(node["surface"])
             surf, surf_norm = surfaces[sf_id]
             dist_mm = float(node["distance"]) * M_TO_MM
-            off = surf.makeOffsetShape(dist_mm, 1e-4, fill=False)
+            signed_dist_mm = -dist_mm if rev else dist_mm
+            off = surf.makeOffsetShape(signed_dist_mm, 1e-4, fill=False)
             surfaces[nid] = (off, surf_norm)
 
         elif ntype == "helix":
@@ -1970,8 +1976,11 @@ def _try_build_parametric_assoc_sweep(doc: Any, graph: dict[str, Any]) -> tuple[
     ext = doc.addObject("Part::Extrusion", f"{cut_id}_tool")
     ext.Base = sk_hole
     ext.DirMode = "Normal"
-    ext.LengthFwd = cut_depth_mm if sign < 0 else 0.0
-    ext.LengthRev = cut_depth_mm if sign > 0 else 0.0
+    # Positive normal_offset sits outside the wall (cut inward); negative sits inside (cut outward)
+    cut_inward = normal_offset_mm >= 0.0
+    eff_sign = sign if cut_inward else -sign
+    ext.LengthFwd = cut_depth_mm if eff_sign < 0 else 0.0
+    ext.LengthRev = cut_depth_mm if eff_sign > 0 else 0.0
     ext.Solid = True
 
     cut_obj = doc.addObject("Part::Cut", cut_id)
@@ -2560,7 +2569,13 @@ def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tup
         return None
     w = float(prof[0]["width"]) * M_TO_MM
     h = float(prof[0]["height"]) * M_TO_MM
+    has_rev = "reversed" in off_n and off_n["reversed"] is not None
+    has_old = "reverse" in off_n and off_n["reverse"] is not None
+    if has_rev and has_old and bool(off_n["reversed"]) != bool(off_n["reverse"]):
+        raise ValueError(f"surface_offset {off_n.get('id')!r} has conflicting 'reversed' and 'reverse' flags")
+    rev = bool(off_n["reversed"] if has_rev else off_n.get("reverse", False))
     dist_mm = float(off_n["distance"]) * M_TO_MM
+    signed_dist_mm = -dist_mm if rev else dist_mm
 
     sk = doc.addObject("Sketcher::SketchObject", str(sk_n["id"]))
     sk.Placement = App.Placement()
@@ -2585,7 +2600,7 @@ def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tup
 
     off = doc.addObject("Part::Offset", str(off_n["id"]))
     off.Source = sf
-    off.Value = dist_mm
+    off.Value = signed_dist_mm
     off.Fill = False
     doc.recompute()
 
@@ -3121,10 +3136,16 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             hz = h_pl.Rotation.multVec(App.Vector(0, 0, 1))
             param = float(sk_hole.MapPathParameter)
             base_pt = e_path.valueAt(e_path.FirstParameter + param * (e_path.LastParameter - e_path.FirstParameter))
-            # Signed offset along outward radial vector
+            # Signed offset along outward radial vector (preserves negative normal_offset on round-trip)
             diff = h_pl.Base.sub(base_pt)
             diam_m = float(sk_hole.getDatum(f"{sk_hole.Name}__diameter").Value) * 1e-3
-            n_off_m = diff.Length * 1e-3
+            arc_center = getattr(e_path.Curve, "Location", getattr(e_path.Curve, "Center", App.Vector(0, 0, 0)))
+            r_out = base_pt.sub(arc_center)
+            if r_out.Length > 1e-9:
+                r_out.normalize()
+                n_off_m = float(diff.dot(r_out)) * 1e-3
+            else:
+                n_off_m = float(diff.Length) * 1e-3
             # Determine frame normal sign matching radial outward direction
             cut_reversed = (float(ext_tool.LengthFwd.Value) > 0.0)
             nodes.append({
@@ -3290,11 +3311,17 @@ def run_job(job_path: str) -> None:
             }
         else:
             baseline = _combine_si(component_baselines)
+        output_kind = "assembly" if is_asm else ("open_sheet" if parametric_mode == "open_surface" else "solid")
+        writable_parameters = [p["canonical"] for p in _collect_editable_params(reloaded)]
+        transfer_tier = "feature" if (parametric_mode != "brep" and writable_parameters) else "brep"
         payload = {
             "ok": True,
             "verify_mode": "final_reload",
             "document_type": "assembly" if is_asm else "part",
+            "output_kind": output_kind,
+            "transfer_tier": transfer_tier,
             "parametric_mode": parametric_mode,
+            "writable_parameters": writable_parameters,
             "fcstd_path": out_fcstd,
             "component_count": len(component_baselines),
             "baseline": baseline,

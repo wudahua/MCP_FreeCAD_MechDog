@@ -309,3 +309,94 @@ def test_helix_sweep_and_transform13_assembly_measure(tmp_path: Path) -> None:
     # Measure Part::Feature directly (non-Body)
     m_res = measure_body(asm_fc, body="BlockB", freecadcmd=COMMAND)
     assert m_res["ok"] and math.isclose(m_res["metrics"]["volume_mm3"], 1000.0, rel_tol=1e-4)
+
+
+def test_assoc_sweep_negative_normal_offset_roundtrip(tmp_path: Path) -> None:
+    """v2.0 §7.5 P0-1: negative normal_offset must preserve its sign on export round-trip."""
+    from freecad_mcp.crosscad.exporter import export_fcstd_to_ir
+
+    base_ir = Path(__file__).resolve().parents[1] / ".crosscad_cache" / "CrossCAD-IR-main" / "handoff" / "freecad" / "freecad_assoc_curved_bracket_v14" / "model.ir.json"
+    if not base_ir.is_file():
+        pytest.skip("CrossCAD-IR-main cache not present")
+    graph = json.loads(base_ir.read_text(encoding="utf-8"))
+    for node in graph["nodes"]:
+        if isinstance(node, dict) and node.get("type") == "sketch":
+            att = (node.get("ref") or {}).get("attach") or {}
+            if att.get("kind") == "point_on_curve":
+                orig_off = float(att["normal_offset"])
+                assert orig_off > 0.0
+                neg_off = -orig_off
+                att["normal_offset"] = neg_off
+                # Move sketch origin to inward radial offset (65mm - orig_off)
+                ox, oy, oz = node["frame"]["origin"]
+                r = math.hypot(ox, oy)
+                ux, uy = ox / r, oy / r
+                node["frame"]["origin"] = [ox - 2.0 * orig_off * ux, oy - 2.0 * orig_off * uy, oz]
+                # Point extrude outward (opposite direction) to cut through curved bracket wall
+                break
+    for node in graph["nodes"]:
+        if isinstance(node, dict) and node.get("type") == "extrude" and node.get("operation") == "cut":
+            node["reversed"] = not bool(node.get("reversed", False))
+
+    fc_out = tmp_path / "neg_offset.FCStd"
+    res = compile_ir_graph(graph, fc_out, freecadcmd=COMMAND)
+    assert res["ok"], res
+    assert res["output_kind"] == "solid"
+    assert res["transfer_tier"] == "feature"
+    assert res["writable_parameters"]
+
+    exp = export_fcstd_to_ir(fc_out, freecadcmd=COMMAND)
+    assert exp["ok"], exp
+    hole_sk = next(
+        n for n in exp["ir"]["nodes"]
+        if isinstance(n, dict) and ((n.get("ref") or {}).get("attach") or {}).get("kind") == "point_on_curve"
+    )
+    exported_off = hole_sk["ref"]["attach"]["normal_offset"]
+    assert exported_off < 0.0, f"Expected negative normal_offset, got {exported_off}"
+    assert math.isclose(exported_off, neg_off, abs_tol=1e-5)
+
+
+def test_surface_offset_reversed_sign_and_compile_disclosure(tmp_path: Path) -> None:
+    """v2.0 §7.5 P0-2 & P0-4: surface_offset reversed sign + output_kind/transfer_tier/writable_parameters."""
+    def _mk_off(rev: bool) -> dict:
+        return {
+            "schema_version": "crosscad-ir/1.3",
+            "profile_version": "1.3.0",
+            "units": "meters",
+            "extrude_direction_basis": "sketch_frame",
+            "nodes": [
+                {
+                    "id": "sk_sf",
+                    "type": "sketch",
+                    "ref": {"datum": "front", "offset": 0.0},
+                    "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                    "profile": [{"kind": "rectangle", "cx": 0.0, "cy": 0.0, "width": 0.04, "height": 0.04}],
+                },
+                {"id": "sf_1", "type": "surface_planar", "sketch": "sk_sf"},
+                {"id": "sf_off", "type": "surface_offset", "surface": "sf_1", "distance": 0.005, "closed": False, "reversed": rev},
+            ],
+        }
+
+    r_pos = compile_ir_graph(_mk_off(False), tmp_path / "off_pos.FCStd", freecadcmd=COMMAND)
+    r_neg = compile_ir_graph(_mk_off(True), tmp_path / "off_neg.FCStd", freecadcmd=COMMAND)
+    assert r_pos["ok"] and r_neg["ok"], (r_pos, r_neg)
+    assert r_pos["output_kind"] == "open_sheet"
+    assert r_pos["transfer_tier"] == "feature"
+    assert "sf_off.distance" in r_pos["writable_parameters"]
+    assert math.isclose(r_pos["baseline"]["tight_bbox_m"]["min"][2], 0.005, abs_tol=1e-6)
+    assert math.isclose(r_neg["baseline"]["tight_bbox_m"]["min"][2], -0.005, abs_tol=1e-6)
+
+    # Verify brep fallback honestly discloses transfer_tier="brep" and empty writable_parameters
+    brep_graph = {
+        "schema_version": "crosscad-ir/1.3",
+        "profile_version": "1.3.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "nodes": [{"id": "b1", "type": "box", "width": 0.02, "depth": 0.02, "height": 0.01}],
+    }
+    r_brep = compile_ir_graph(brep_graph, tmp_path / "brep_box.FCStd", freecadcmd=COMMAND)
+    assert r_brep["ok"], r_brep
+    assert r_brep["output_kind"] == "solid"
+    assert r_brep["parametric_mode"] == "brep"
+    assert r_brep["transfer_tier"] == "brep"
+    assert r_brep["writable_parameters"] == []

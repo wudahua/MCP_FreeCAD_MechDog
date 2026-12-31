@@ -19,6 +19,14 @@ from typing import Any
 import crosscad_ir as cx
 
 from ..version import __version__
+from .capabilities import (
+    L3_IMPLEMENTED_PART_NODES,
+    L3_UNIMPLEMENTED_PART_NODES,
+    SHEET_METAL_NODES,
+    SUPPORTED_ASSEMBLY_NODES,
+    SUPPORTED_NODES,
+    SUPPORTED_PART_NODES,
+)
 
 ADAPTER_NAME = "MCP_FreeCAD_MechDog"
 PROFILES_SUPPORTED: tuple[str, ...] = ("1.4", "1.3", "1.2", "1.1", "1.0")
@@ -30,55 +38,7 @@ DATUM_NORMALS: dict[str, tuple[float, float, float]] = {
     "right": (1.0, 0.0, 0.0),
 }
 
-SHEET_METAL_NODES: frozenset[str] = frozenset({
-    "sheet_metal",
-    "sketched_bend",
-    "edge_flange",
-})
-
-SUPPORTED_PART_NODES: frozenset[str] = frozenset({
-    "sketch",
-    "extrude",
-    "revolve",
-    "fillet",
-    "chamfer",
-    "hole",
-    "shell",
-    "mirror",
-    "linear_pattern",
-    "circular_pattern",
-    "loft",
-    "sweep",
-    "rib",
-    "curve_pattern",
-    "box",
-    "sketch_3d",
-    "helix",
-    "surface_extrude",
-    "surface_loft",
-    "surface_planar",
-    "knit_surface",
-    "thicken",
-    "trim_surface",
-    "mirror_body",
-    "combine",
-    "move_copy_body",
-    "surface_revolve",
-    "surface_sweep",
-    "surface_offset",
-    "surface_fill",
-    "surface_cut",
-    "var_fillet",
-    "draft",
-    "cosmetic_thread",
-})
-
-SUPPORTED_ASSEMBLY_NODES: frozenset[str] = frozenset({
-    "component",
-    "mate",
-})
-
-SUPPORTED_NODES: frozenset[str] = SUPPORTED_PART_NODES | SUPPORTED_ASSEMBLY_NODES
+_TRIVIAL_CONTINUITIES: frozenset[str] = frozenset({"", "none", "g0", "free"})
 
 
 def _cross(
@@ -237,24 +197,25 @@ def _plan_node(
         })
         return None, gaps, warnings
 
-    if ntype == "surface_revolve":
-        axis = node.get("axis")
-        sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
-        if not isinstance(axis, dict) and not _sketch_has_axis(sketch_node):
-            gaps.append({
-                "code": "GAP_EXT_PRECONDITION_FAILED",
-                "path": path,
-                "node_id": nid,
-                "message": "surface_revolve requires an explicit 'axis' or centerline in the referenced sketch.",
-            })
-            return None, gaps, warnings
-        angle_rad = float(node.get("angle", 2.0 * math.pi))
-        return {
+    if ntype in L3_UNIMPLEMENTED_PART_NODES:
+        if ntype == "surface_revolve":
+            axis = node.get("axis")
+            sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
+            if not isinstance(axis, dict) and not _sketch_has_axis(sketch_node):
+                gaps.append({
+                    "code": "GAP_EXT_PRECONDITION_FAILED",
+                    "path": path,
+                    "node_id": nid,
+                    "message": "surface_revolve requires an explicit 'axis' or centerline in the referenced sketch.",
+                })
+                return None, gaps, warnings
+        gaps.append({
+            "code": "GAP_EXT_PRECONDITION_FAILED",
+            "path": path,
             "node_id": nid,
-            "type": ntype,
-            "backend": "Part.Face.revolve",
-            "angle_deg": math.degrees(angle_rad),
-        }, gaps, warnings
+            "message": f"Node type {ntype!r} is not yet implemented in the FreeCAD L3 worker (shared capability table).",
+        })
+        return None, gaps, warnings
 
     if ntype not in SUPPORTED_NODES:
         gaps.append({
@@ -333,7 +294,12 @@ def _plan_node(
         }, gaps, warnings
 
     if ntype == "thicken":
-        side = str(node.get("side", "side1"))
+        raw_side = node.get("side")
+        if raw_side is None:
+            warnings.append("THICKEN_SIDE_OMITTED")
+            side = "side1"
+        else:
+            side = str(raw_side)
         thickness_mm = _m_to_mm(node["thickness"])
         total_mm = thickness_mm * 2.0 if side == "both" else thickness_mm
         return {
@@ -344,6 +310,40 @@ def _plan_node(
             "thickness_mm": thickness_mm,
             "total_thickness_mm": total_mm,
         }, gaps, warnings
+
+    if ntype == "surface_offset":
+        has_rev = "reversed" in node and node["reversed"] is not None
+        has_old = "reverse" in node and node["reverse"] is not None
+        if has_rev and has_old and bool(node["reversed"]) != bool(node["reverse"]):
+            gaps.append({
+                "code": "GAP_EXT_PRECONDITION_FAILED",
+                "path": path,
+                "node_id": nid,
+                "message": "surface_offset has conflicting 'reversed' and legacy 'reverse' flags.",
+            })
+            return None, gaps, warnings
+        return {
+            "node_id": nid,
+            "type": ntype,
+            "backend": "Part::Offset",
+            "reversed": bool(node["reversed"] if has_rev else node.get("reverse", False)),
+            "distance_mm": _m_to_mm(node["distance"]),
+        }, gaps, warnings
+
+    if ntype in ("loft", "surface_loft", "surface_fill"):
+        for ckey in ("start_continuity", "end_continuity", "continuity", "boundary_continuities"):
+            val = node.get(ckey)
+            items = val if isinstance(val, list) else ([val] if val is not None else [])
+            for item in items:
+                norm_c = str(item).strip().lower()
+                if norm_c not in _TRIVIAL_CONTINUITIES:
+                    gaps.append({
+                        "code": "GAP_EXT_PRECONDITION_FAILED",
+                        "path": path,
+                        "node_id": nid,
+                        "message": f"{ntype} continuity {ckey}={item!r} is not yet calibrated in FreeCAD L3; failing closed.",
+                    })
+                    return None, gaps, warnings
 
     if ntype == "circular_pattern":
         return {
