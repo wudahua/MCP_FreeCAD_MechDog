@@ -87,6 +87,7 @@ def export_fcstd_to_ir(
         profile="1.4",
         source_summary=source_summary,
         strict_intent=True,
+        strict_fields=True,
     )
     if not ve["ok"]:
         return {

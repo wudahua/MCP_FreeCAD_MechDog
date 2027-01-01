@@ -183,6 +183,51 @@ def _plan_sketch(node: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
+def _check_extrude_submodes(
+    node: dict[str, Any],
+    path: str,
+    nid: Any,
+    ntype: str,
+) -> list[dict[str, Any]]:
+    """Fail-closed guard for uncalibrated/unsupported extrude submodes (Phase 8.5)."""
+    gaps: list[dict[str, Any]] = []
+    if node.get("flip_side_to_cut") is True:
+        gaps.append({
+            "code": "GAP_UNSUPPORTED_SUBMODE",
+            "path": f"{path}.flip_side_to_cut",
+            "node_id": nid,
+            "message": f"{ntype} flip_side_to_cut=true is not supported by FreeCAD L3; failing closed.",
+        })
+    region_anchors = node.get("region_anchors")
+    if isinstance(region_anchors, list) and len(region_anchors) > 0:
+        gaps.append({
+            "code": "GAP_UNSUPPORTED_SUBMODE",
+            "path": f"{path}.region_anchors",
+            "node_id": nid,
+            "message": f"{ntype} region_anchors (multi-contour region selection) is not supported by FreeCAD L3; failing closed.",
+        })
+    draft_angle = node.get("draft_angle")
+    if (
+        isinstance(draft_angle, (int, float))
+        and not isinstance(draft_angle, bool)
+        and abs(float(draft_angle)) > 1e-12
+    ):
+        gaps.append({
+            "code": "GAP_UNSUPPORTED_SUBMODE",
+            "path": f"{path}.draft_angle",
+            "node_id": nid,
+            "message": f"{ntype} non-zero draft_angle={draft_angle} is not calibrated in FreeCAD L3; failing closed.",
+        })
+    if node.get("thin") is True:
+        gaps.append({
+            "code": "GAP_UNSUPPORTED_SUBMODE",
+            "path": f"{path}.thin",
+            "node_id": nid,
+            "message": f"{ntype} thin=true (thin-feature extrude) is not supported by FreeCAD L3; failing closed.",
+        })
+    return gaps
+
+
 def _plan_node(
     idx: int,
     node: dict[str, Any],
@@ -288,6 +333,9 @@ def _plan_node(
         return _plan_sketch(node), gaps, warnings
 
     if ntype == "extrude":
+        sub_gaps = _check_extrude_submodes(node, path, nid, ntype)
+        if sub_gaps:
+            return None, sub_gaps, warnings
         sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
         direction, dir_warnings = resolve_extrude_direction(node, sketch_node, basis)
         warnings.extend(dir_warnings)
@@ -413,6 +461,9 @@ def _plan_node(
         }, gaps, warnings
 
     if ntype == "surface_extrude":
+        sub_gaps = _check_extrude_submodes(node, path, nid, ntype)
+        if sub_gaps:
+            return None, sub_gaps, warnings
         sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
         direction, dir_warnings = resolve_extrude_direction(node, sketch_node, basis)
         warnings.extend(dir_warnings)
@@ -518,6 +569,17 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
     if lv == "L1" or not accepted:
         return base
 
+    # Phase 8.5 fail-closed: promote UNDECLARED_VENDOR_FIELD warnings to blocking L2 gaps.
+    seen_gap_keys: set[tuple[str | None, str | None]] = {
+        (g.get("code"), g.get("path")) for g in gaps if isinstance(g, dict)
+    }
+    for w in rep.warnings:
+        if isinstance(w, dict) and w.get("code") == "UNDECLARED_VENDOR_FIELD":
+            key = (w.get("code"), w.get("path"))
+            if key not in seen_gap_keys:
+                gaps.append(dict(w))
+                seen_gap_keys.add(key)
+
     nodes = graph.get("nodes") if isinstance(graph, dict) else None
     basis = str(graph.get("extrude_direction_basis", "sketch_frame")) if isinstance(graph, dict) else "sketch_frame"
     plan_steps: list[dict[str, Any]] = []
@@ -533,7 +595,11 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
             step, node_gaps, node_warnings = _plan_node(idx, node, nodes_by_id, basis)
             if step is not None:
                 plan_steps.append(step)
-            gaps.extend(node_gaps)
+            for g in node_gaps:
+                key = (g.get("code"), g.get("path")) if isinstance(g, dict) else (None, None)
+                if key not in seen_gap_keys:
+                    gaps.append(g)
+                    seen_gap_keys.add(key)
             warnings.extend(node_warnings)
 
     base["gaps"] = gaps

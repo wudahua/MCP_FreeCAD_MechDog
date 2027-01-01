@@ -21,6 +21,9 @@ _WORKER_PATH = Path(__file__).resolve().with_name("_freecad_worker.py")
 
 
 _KNOWN_WORKER_ERROR_CODES: tuple[str, ...] = (
+    "CROSSCAD_GAP_REJECTED",
+    "FILLET_DEGRADED_SKIPPED_EDGES",
+    "ASSEMBLY_COMPONENT_FAILED",
     "OCCT_FILLET_CRITICAL_RADIUS",
     "OCCT_FILLET_INVALID_SOLID",
     "EDGE_ANCHOR_NOT_FOUND",
@@ -64,6 +67,65 @@ def _resolve_freecadcmd(explicit: list[str] | None = None) -> list[str]:
     raise RuntimeError("No FreeCADCmd executable found; pass freecadcmd or set FREECAD_TEST_COMMAND")
 
 
+def _discover_sibling_baseline(ir_path: Path) -> Path | None:
+    """Discover sibling ``<key>.baseline.json`` next to an IR file if present."""
+    name = ir_path.name
+    stem = name[: -len(".ir.json")] if name.endswith(".ir.json") else ir_path.stem
+    candidate = ir_path.with_name(f"{stem}.baseline.json")
+    return candidate if candidate.is_file() else None
+
+
+def _apply_fail_closed_post_checks(
+    data: dict[str, Any],
+    *,
+    baseline_file: Path | str | None,
+    tier: str,
+    approximated: bool,
+) -> dict[str, Any]:
+    """Enforce Phase 8.5 fail-closed rules: no ``ok=True`` on degraded/FAIL/UNKNOWN."""
+    if data.get("degraded"):
+        data["ok"] = False
+        data.setdefault("status", "degraded")
+        data.setdefault("error_code", "FILLET_DEGRADED_SKIPPED_EDGES")
+
+    if baseline_file is not None and data.get("ok", False) and isinstance(data.get("baseline"), dict):
+        bl_path = Path(baseline_file).resolve()
+        if not bl_path.is_file():
+            data["ok"] = False
+            data["status"] = "unverified"
+            data["error_code"] = "BASELINE_FILE_NOT_FOUND"
+            data["baseline_file"] = str(bl_path)
+            return data
+        expected = json.loads(bl_path.read_text(encoding="utf-8-sig"))
+        out_kind = data.get("output_kind")
+        cmp_kind = "open_sheet" if out_kind == "open_sheet" else None
+        cmp_res = compare_against_baseline(
+            expected,
+            data["baseline"],
+            tier=tier,
+            approximated=approximated,
+            output_kind=cmp_kind,
+        )
+        verdict = str(cmp_res.get("verdict") or "UNKNOWN")
+        data["baseline_file"] = str(bl_path)
+        data["baseline_comparison"] = cmp_res
+        data["baseline_verdict"] = verdict
+        ok_verdicts = (
+            ("PASS_CORE_STRICT", "PASS_APPROXIMATED")
+            if (tier == "approximated" or approximated)
+            else ("PASS_CORE_STRICT",)
+        )
+        if verdict not in ok_verdicts:
+            data["ok"] = False
+            if verdict == "FAIL":
+                data["status"] = "baseline_failed"
+                data["error_code"] = "BASELINE_MISMATCH"
+            else:
+                data["status"] = "unverified"
+                data["error_code"] = "BASELINE_UNVERIFIED"
+    return data
+
+
 def compile_ir_graph(
     graph: dict[str, Any],
     out_fcstd: Path,
@@ -72,12 +134,17 @@ def compile_ir_graph(
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
     apply_sketch_intent: bool = True,
+    baseline_file: Path | str | None = None,
+    tier: str = "core_strict",
+    approximated: bool = False,
 ) -> dict[str, Any]:
     """Compile a CrossCAD-IR graph into ``out_fcstd`` and measure ``final_reload``."""
     check = evaluate(graph, level="L2")
     if not check["accepted"] or not check["compiled"]:
         return {
             "ok": False,
+            "status": "rejected",
+            "error_code": "CROSSCAD_GAP_REJECTED" if check["gaps"] else "IR_VALIDATION_FAILED",
             "native_called": False,
             "verify_mode": None,
             "accepted": check["accepted"],
@@ -125,7 +192,12 @@ def compile_ir_graph(
         data = json.loads(res_path.read_text(encoding="utf-8"))
         data["native_called"] = True
         data["warnings"] = check["warnings"]
-        return data
+        return _apply_fail_closed_post_checks(
+            data,
+            baseline_file=baseline_file,
+            tier=tier,
+            approximated=approximated,
+        )
 
 
 def compile_ir_file(
@@ -136,11 +208,18 @@ def compile_ir_file(
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
     apply_sketch_intent: bool = True,
+    baseline_file: Path | str | None = None,
+    auto_baseline: bool = True,
+    tier: str = "core_strict",
+    approximated: bool = False,
 ) -> dict[str, Any]:
     """Load an IR JSON file and compile it to ``out_fcstd`` with ``final_reload``."""
     ir_path = Path(ir_path).resolve()
     graph = json.loads(ir_path.read_text(encoding="utf-8-sig"))
     root = Path(package_root).resolve() if package_root else ir_path.parent
+    resolved_baseline: Path | str | None = baseline_file
+    if resolved_baseline is None and auto_baseline:
+        resolved_baseline = _discover_sibling_baseline(ir_path)
     return compile_ir_graph(
         graph,
         out_fcstd,
@@ -148,6 +227,9 @@ def compile_ir_file(
         freecadcmd=freecadcmd,
         timeout=timeout,
         apply_sketch_intent=apply_sketch_intent,
+        baseline_file=resolved_baseline,
+        tier=tier,
+        approximated=approximated,
     )
 
 

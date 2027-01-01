@@ -1099,11 +1099,24 @@ def _detect_server_freecadcmd() -> list[str] | None:
     return None
 
 
+def _read_bundled_addon_version() -> str | None:
+    """Read `<version>` from bundled `addon/FreeCADMCP/package.xml` if present."""
+    import re
+    from pathlib import Path
+
+    pkg_xml = Path(__file__).resolve().parents[2] / "addon" / "FreeCADMCP" / "package.xml"
+    if not pkg_xml.is_file():
+        return None
+    m = re.search(r"<version>([^<]+)</version>", pkg_xml.read_text(encoding="utf-8"))
+    return m.group(1).strip() if m else None
+
+
 @tool
 def freecad_server_info(ctx: Context) -> ToolResponse:
     """Return server metadata, supported CrossCAD-IR profiles, and conformance status."""
     import json
     from .crosscad.adapter import ADAPTER_NAME, CONFORMANCE_LEVEL, PROFILES_SUPPORTED
+    from .version import PROTOCOL_VERSION
 
     try:
         import crosscad_ir
@@ -1111,9 +1124,29 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
     except ImportError:
         crosscad_version = "not_installed"
 
+    bundled_addon_version = _read_bundled_addon_version()
+    connected_addon_version: str | None = None
+    addon_version_match: bool | None = None
+    conn = state.freecad_connection
+    if conn is not None:
+        try:
+            rpc_status = conn.get_rpc_status()
+            if isinstance(rpc_status, dict):
+                raw_ver = rpc_status.get("addon_version")
+                if raw_ver is not None:
+                    connected_addon_version = str(raw_ver).strip() or None
+        except Exception:
+            connected_addon_version = None
+    if connected_addon_version is not None:
+        addon_version_match = connected_addon_version == __version__
+
     payload = {
         "server": ADAPTER_NAME,
         "package_version": __version__,
+        "protocol_version": PROTOCOL_VERSION,
+        "bundled_addon_version": bundled_addon_version,
+        "connected_addon_version": connected_addon_version,
+        "addon_version_match": addon_version_match,
         "upstream_base": "neka-nat/freecad-mcp@771b7f10",
         "license": "MIT",
         "cad_backend": "freecad",
@@ -1121,6 +1154,10 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
         "profiles_supported": list(PROFILES_SUPPORTED),
         "crosscad_ir_version": crosscad_version,
         "conformance_level": CONFORMANCE_LEVEL,
+        "parametric_lowering_modes": {
+            "sketch_intent_partdesign": ["sketch", "extrude", "fillet", "chamfer", "mirror"],
+            "brep_fallback_note": "Complex circular_pattern / multi-body chains fall back to brep mode.",
+        },
         "freecad_cmd_detected": _detect_server_freecadcmd(),
         "restricted_mode": state.restricted_mode,
     }
@@ -1134,35 +1171,58 @@ def freecad_execute_ir(
     ir_file: str | None = None,
     output_fcstd: str | None = None,
     package_root: str | None = None,
+    baseline_file: str | None = None,
+    tier: str = "core_strict",
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Compile a CrossCAD-IR graph (str JSON, dict, or file path) into a native .FCStd with final_reload SI baseline."""
+    """Compile a CrossCAD-IR graph (str JSON, dict, or file path) into a native .FCStd with final_reload SI baseline.
+
+    Note: ``sketch_intent_partdesign`` natively lowers ``sketch/extrude/fillet/chamfer/mirror``;
+    complex ``circular_pattern`` chains fall back to ``brep`` mode. When ``baseline_file`` is
+    provided (or a sibling ``<key>.baseline.json`` exists for ``ir_file``), enforces fail-closed
+    baseline comparison via ``crosscad_ir.baseline.compare``.
+    """
     import json
     import tempfile
     from pathlib import Path
     from .crosscad.compiler import compile_ir_file, compile_ir_graph
 
-    if bool(ir_json) == bool(ir_file):
+    has_json = ir_json is not None and ir_json != ""
+    has_file = ir_file is not None and ir_file != ""
+    if not has_json and not has_file:
         return ErrorResponse([
             TextContent(
                 type="text",
                 text=json.dumps({
                     "ok": False,
                     "code": "IR_INVALID_INPUT",
-                    "message": "Pass strictly one of ir_json or ir_file.",
+                    "message": "Missing input: pass strictly one of ir_json or ir_file.",
+                }),
+            )
+        ])
+    if has_json and has_file:
+        return ErrorResponse([
+            TextContent(
+                type="text",
+                text=json.dumps({
+                    "ok": False,
+                    "code": "IR_INVALID_INPUT",
+                    "message": "Conflicting inputs: pass strictly one of ir_json or ir_file, not both.",
                 }),
             )
         ])
 
     cmd = _detect_server_freecadcmd()
     target = Path(output_fcstd) if output_fcstd else Path(tempfile.mkdtemp(prefix="fc_ir_")) / "model.FCStd"
-    if ir_file:
+    if has_file:
         res = compile_ir_file(
             Path(ir_file),
             target,
             package_root=Path(package_root) if package_root else None,
             freecadcmd=cmd,
             timeout=timeout,
+            baseline_file=Path(baseline_file) if baseline_file else None,
+            tier=tier,
         )
     else:
         graph = ir_json if isinstance(ir_json, dict) else json.loads(ir_json or "{}")
@@ -1172,6 +1232,8 @@ def freecad_execute_ir(
             package_root=Path(package_root) if package_root else None,
             freecadcmd=cmd,
             timeout=timeout,
+            baseline_file=Path(baseline_file) if baseline_file else None,
+            tier=tier,
         )
     text = json.dumps(res, ensure_ascii=False, indent=2)
     if not res.get("ok"):

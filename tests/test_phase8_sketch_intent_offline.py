@@ -164,15 +164,15 @@ def _mock_worker_response(
     monkeypatch.setattr(exporter_mod, "run_headless", _fake_run_headless)
 
 
-def test_crosscad_ir_v143_locked_and_adapter_accepts_link_arm() -> None:
-    assert cx.__version__ == "1.4.3"
+def test_crosscad_ir_v145_locked_and_adapter_accepts_link_arm() -> None:
+    assert cx.__version__ == "1.4.5"
     assert hasattr(cx, "verify_export")
 
     graph = _link_arm_ir()
     l1 = evaluate(graph, level="L1")
     assert l1["native_called"] is False
     assert l1["accepted"] is True
-    assert l1["crosscad_ir"] == "1.4.3"
+    assert l1["crosscad_ir"] == "1.4.5"
 
     l2 = evaluate(graph, level="L2")
     assert l2["native_called"] is False
