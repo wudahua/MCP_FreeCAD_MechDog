@@ -74,36 +74,50 @@ def export_fcstd_to_ir(
             "occt_version": data.get("occt_version"),
         }
     graph = data["ir"]
-    rep = cx.validate(graph, profile="1.4")
-    if rep.errors:
-        first_err = rep.errors[0]
-        first_code = str(first_err.get("code") or "UNKNOWN")
+    source_summary = data.get("source_summary")
+    if not isinstance(source_summary, dict):
+        exported_objs = list(data.get("exported_objects") or [])
+        source_summary = {
+            "source_roots": exported_objs,
+            "exported_roots": exported_objs,
+            "accounted_gap_roots": [],
+        }
+    ve = cx.verify_export(
+        graph,
+        profile="1.4",
+        source_summary=source_summary,
+        strict_intent=True,
+    )
+    if not ve["ok"]:
         return {
             "ok": False,
             "fcstd_path": str(src),
-            "code": f"L0_EXPORT_INVALID:{first_code}",
+            "code": ve["code"],
             "parametric_mode": data.get("parametric_mode"),
-            "error": f"Exported IR failed L0 validation ({first_code}): {first_err.get('message', '')}",
+            "error": "; ".join(ve.get("errors") or []) or f"Export verification failed ({ve['code']})",
             "ir": graph,
-            "validation": rep.to_dict(),
+            "validation": ve["validation"],
+            "export_verify": ve,
+            "source_summary": source_summary,
             "object_types": data.get("object_types", {}),
             "unsupported_types": data.get("unsupported_types", []),
             "out_ir": None,
             "freecad_version": data.get("freecad_version"),
             "occt_version": data.get("occt_version"),
         }
-    valid_ok = True
-    if out_ir and valid_ok:
+    if out_ir:
         out_path = Path(out_ir).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(graph, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {
-        "ok": valid_ok,
+        "ok": True,
         "fcstd_path": str(src),
         "parametric_mode": data.get("parametric_mode"),
         "ir": graph,
-        "validation": rep.to_dict(),
-        "out_ir": str(Path(out_ir).resolve()) if (out_ir and valid_ok) else None,
+        "validation": ve["validation"],
+        "export_verify": ve,
+        "source_summary": source_summary,
+        "out_ir": str(Path(out_ir).resolve()) if out_ir else None,
         "freecad_version": data.get("freecad_version"),
         "occt_version": data.get("occt_version"),
     }

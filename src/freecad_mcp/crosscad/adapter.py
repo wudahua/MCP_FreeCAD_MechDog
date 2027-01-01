@@ -172,6 +172,14 @@ def _plan_sketch(node: dict[str, Any]) -> dict[str, Any]:
                 })
     if driving_radii:
         step["driving_radius_constraints"] = driving_radii
+    if "sketch_mode" in node:
+        step["sketch_mode"] = node.get("sketch_mode")
+    if isinstance(node.get("constraints"), list):
+        step["constraints_count"] = len(node["constraints"])
+    if isinstance(node.get("dimensions"), list):
+        step["dimensions_count"] = len(node["dimensions"])
+    if isinstance(node.get("intent_summary"), dict):
+        step["has_intent_summary"] = True
     return step
 
 

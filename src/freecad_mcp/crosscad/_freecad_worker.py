@@ -179,6 +179,24 @@ def _build_sketch_wires(
                 pm = _local_to_world_mm(float(prim["xm"]), float(prim["ym"]), origin_mm, xdir, ydir)
                 p2 = _local_to_world_mm(float(prim["x2"]), float(prim["y2"]), origin_mm, xdir, ydir)
                 open_edges.append(Part.Arc(p1, pm, p2).toShape())
+            elif all(k in prim for k in ("cx", "cy", "x1", "y1", "x2", "y2")):
+                cx = float(prim["cx"])
+                cy = float(prim["cy"])
+                x1, y1 = float(prim["x1"]), float(prim["y1"])
+                x2, y2 = float(prim["x2"]), float(prim["y2"])
+                r = math.hypot(x1 - cx, y1 - cy)
+                a1 = math.atan2(y1 - cy, x1 - cx)
+                a2 = math.atan2(y2 - cy, x2 - cx)
+                tau = 2.0 * math.pi
+                dir_val = int(prim.get("dir", 1))
+                dth = ((a2 - a1) % tau) if dir_val >= 0 else -((a1 - a2) % tau)
+                if abs(dth) < 1e-12:
+                    dth = tau if dir_val >= 0 else -tau
+                am = a1 + 0.5 * dth
+                p1 = _local_to_world_mm(x1, y1, origin_mm, xdir, ydir)
+                pm = _local_to_world_mm(cx + r * math.cos(am), cy + r * math.sin(am), origin_mm, xdir, ydir)
+                p2 = _local_to_world_mm(x2, y2, origin_mm, xdir, ydir)
+                open_edges.append(Part.Arc(p1, pm, p2).toShape())
             else:
                 cx = float(prim.get("cx", 0.0))
                 cy = float(prim.get("cy", 0.0))
@@ -562,7 +580,867 @@ def _solid_clean(shape: Part.Shape) -> Part.Shape:
     return shape
 
 
-def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[str, Any]]]:
+_ROLLBACK_DISP_MM = 1e-3  # Frozen 1e-6 m rollback threshold (Phase 8 red line)
+_INTENT_LINEAR_TOL_M = 1e-5  # Frozen 1e-5 m source drift threshold
+_INTENT_ANGLE_TOL_RAD = 1e-4  # Frozen 1e-4 rad source drift threshold
+
+
+def _sketch_signed_area_m2(wires: list[Part.Wire], frame: Any) -> float:
+    """Compute signed 2D area (m^2) of the outer loop in the sketch's local XY frame."""
+    if not wires:
+        return 0.0
+    origin_mm, xdir, ydir, _ = frame
+    best_area = 0.0
+    for w in wires:
+        pts: list[tuple[float, float]] = []
+        ordered = w.OrderedEdges if hasattr(w, "OrderedEdges") else list(w.Edges)
+        for e in ordered:
+            n_seg = 1 if "line" in type(e.Curve).__name__.lower() else 16
+            u0, u1 = float(e.FirstParameter), float(e.LastParameter)
+            for k in range(n_seg):
+                u = u0 + (u1 - u0) * (k / n_seg)
+                pv = e.valueAt(u)
+                dx = float(pv.x) - origin_mm[0]
+                dy = float(pv.y) - origin_mm[1]
+                dz = float(pv.z) - origin_mm[2]
+                lx = (dx * xdir[0] + dy * xdir[1] + dz * xdir[2]) * 1e-3
+                ly = (dx * ydir[0] + dy * ydir[1] + dz * ydir[2]) * 1e-3
+                pts.append((lx, ly))
+        if len(pts) < 3:
+            continue
+        s = 0.0
+        n_p = len(pts)
+        for i in range(n_p):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n_p]
+            s += x1 * y2 - x2 * y1
+        area = 0.5 * s
+        if abs(area) > abs(best_area):
+            best_area = area
+    return _clean_zero(best_area)
+
+
+def _prim_line_geom_m(prim: dict[str, Any] | None) -> tuple[float, float, float, float, float, float, float] | None:
+    if not isinstance(prim, dict) or prim.get("kind") != "line":
+        return None
+    x1, y1 = float(prim["x1"]), float(prim["y1"])
+    x2, y2 = float(prim["x2"]), float(prim["y2"])
+    length = math.hypot(x2 - x1, y2 - y1)
+    if length <= 1e-12:
+        return None
+    return (x1, y1, x2, y2, (x2 - x1) / length, (y2 - y1) / length, length)
+
+
+def _prim_circle_geom_m(prim: dict[str, Any] | None) -> tuple[float, float, float] | None:
+    if not isinstance(prim, dict):
+        return None
+    pk = prim.get("kind")
+    if pk == "circle":
+        r = float(prim["radius"]) if "radius" in prim else float(prim["diameter"]) * 0.5
+        return (float(prim.get("cx", 0.0)), float(prim.get("cy", 0.0)), r)
+    if pk == "arc":
+        if "cx" in prim and "cy" in prim and "x1" in prim and "y1" in prim:
+            cx, cy = float(prim["cx"]), float(prim["cy"])
+            return (cx, cy, math.hypot(float(prim["x1"]) - cx, float(prim["y1"]) - cy))
+        if "radius" in prim:
+            return (float(prim.get("cx", 0.0)), float(prim.get("cy", 0.0)), float(prim["radius"]))
+    if pk == "arc_3point" and all(k in prim for k in ("x1", "y1", "xm", "ym", "x2", "y2")):
+        ax, ay = float(prim["x1"]), float(prim["y1"])
+        bx, by = float(prim["xm"]), float(prim["ym"])
+        cx, cy = float(prim["x2"]), float(prim["y2"])
+        d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        if abs(d) <= 1e-15:
+            return None
+        ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
+        uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
+        return (ux, uy, math.hypot(ax - ux, ay - uy))
+    return None
+
+
+def _prim_point_2d_m(prim: dict[str, Any] | None, role: str, *, is_origin: bool = False) -> tuple[float, float] | None:
+    if is_origin:
+        return (0.0, 0.0)
+    if not isinstance(prim, dict):
+        return None
+    pk = prim.get("kind")
+    if pk == "line":
+        lg = _prim_line_geom_m(prim)
+        if lg is None:
+            return None
+        if role == "start":
+            return (lg[0], lg[1])
+        if role == "end":
+            return (lg[2], lg[3])
+        if role in ("mid", "center", "whole"):
+            return (0.5 * (lg[0] + lg[2]), 0.5 * (lg[1] + lg[3]))
+        return None
+    cg = _prim_circle_geom_m(prim)
+    if cg is not None:
+        cx, cy, rad = cg
+        if role in ("center", "whole"):
+            return (cx, cy)
+        if role == "left_tangent":
+            return (cx - rad, cy)
+        if role == "right_tangent":
+            return (cx + rad, cy)
+        if role == "top_tangent":
+            return (cx, cy + rad)
+        if role == "bottom_tangent":
+            return (cx, cy - rad)
+        if role == "start" and "x1" in prim and "y1" in prim:
+            return (float(prim["x1"]), float(prim["y1"]))
+        if role == "end" and "x2" in prim and "y2" in prim:
+            return (float(prim["x2"]), float(prim["y2"]))
+        if role == "mid" and "xm" in prim and "ym" in prim:
+            return (float(prim["xm"]), float(prim["ym"]))
+    return None
+
+
+def _pt_to_inf_line_m(pt: tuple[float, float], lg: tuple[float, float, float, float, float, float, float]) -> float:
+    return abs((pt[0] - lg[0]) * lg[5] - (pt[1] - lg[1]) * lg[4])
+
+
+def _intent_constraint_ok(c: dict[str, Any], by_eid: dict[str, dict[str, Any]]) -> bool:
+    ctype = c.get("type")
+    refs = c.get("refs") or []
+    res: list[tuple[bool, dict[str, Any] | None, str]] = []
+    for r in refs:
+        eid = str(r.get("eid") or "")
+        role = str(r.get("point", "whole"))
+        if eid == "@origin":
+            res.append((True, None, "center"))
+        elif eid in by_eid:
+            res.append((False, by_eid[eid], role))
+        else:
+            return False
+    if ctype == "coincident" and len(res) >= 2:
+        p1 = _prim_point_2d_m(res[0][1], res[0][2], is_origin=res[0][0])
+        p2 = _prim_point_2d_m(res[1][1], res[1][2], is_origin=res[1][0])
+        if p1 is not None and p2 is not None and math.hypot(p1[0] - p2[0], p1[1] - p2[1]) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif ctype == "concentric" and len(res) >= 2:
+        c1, c2 = _prim_circle_geom_m(res[0][1]), _prim_circle_geom_m(res[1][1])
+        if c1 is not None and c2 is not None and math.hypot(c1[0] - c2[0], c1[1] - c2[1]) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif ctype == "horizontal" and len(res) >= 1:
+        if len(res) == 1:
+            lg = _prim_line_geom_m(res[0][1])
+            if lg is not None and abs(lg[5]) > _INTENT_ANGLE_TOL_RAD:
+                return False
+        else:
+            p1 = _prim_point_2d_m(res[0][1], res[0][2], is_origin=res[0][0])
+            p2 = _prim_point_2d_m(res[1][1], res[1][2], is_origin=res[1][0])
+            if p1 is not None and p2 is not None and abs(p1[1] - p2[1]) > _INTENT_LINEAR_TOL_M:
+                return False
+    elif ctype == "vertical" and len(res) >= 1:
+        if len(res) == 1:
+            lg = _prim_line_geom_m(res[0][1])
+            if lg is not None and abs(lg[4]) > _INTENT_ANGLE_TOL_RAD:
+                return False
+        else:
+            p1 = _prim_point_2d_m(res[0][1], res[0][2], is_origin=res[0][0])
+            p2 = _prim_point_2d_m(res[1][1], res[1][2], is_origin=res[1][0])
+            if p1 is not None and p2 is not None and abs(p1[0] - p2[0]) > _INTENT_LINEAR_TOL_M:
+                return False
+    elif ctype == "equal_length" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None and abs(l1[6] - l2[6]) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif ctype == "equal_radius" and len(res) >= 2:
+        c1, c2 = _prim_circle_geom_m(res[0][1]), _prim_circle_geom_m(res[1][1])
+        if c1 is not None and c2 is not None and abs(c1[2] - c2[2]) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif ctype == "equal" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        c1, c2 = _prim_circle_geom_m(res[0][1]), _prim_circle_geom_m(res[1][1])
+        if l1 is not None and l2 is not None and abs(l1[6] - l2[6]) > _INTENT_LINEAR_TOL_M:
+            return False
+        if c1 is not None and c2 is not None and abs(c1[2] - c2[2]) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif ctype == "parallel" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None and abs(l1[4] * l2[5] - l1[5] * l2[4]) > _INTENT_ANGLE_TOL_RAD:
+            return False
+    elif ctype == "perpendicular" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None and abs(l1[4] * l2[4] + l1[5] * l2[5]) > _INTENT_ANGLE_TOL_RAD:
+            return False
+    elif ctype == "collinear" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None:
+            if abs(l1[4] * l2[5] - l1[5] * l2[4]) > _INTENT_ANGLE_TOL_RAD:
+                return False
+            if _pt_to_inf_line_m((l2[0], l2[1]), l1) > _INTENT_LINEAR_TOL_M:
+                return False
+    elif ctype == "tangent" and len(res) >= 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        c1, c2 = _prim_circle_geom_m(res[0][1]), _prim_circle_geom_m(res[1][1])
+        if l1 is not None and c2 is not None:
+            if abs(_pt_to_inf_line_m((c2[0], c2[1]), l1) - c2[2]) > _INTENT_LINEAR_TOL_M:
+                return False
+        elif c1 is not None and l2 is not None:
+            if abs(_pt_to_inf_line_m((c1[0], c1[1]), l2) - c1[2]) > _INTENT_LINEAR_TOL_M:
+                return False
+        elif c1 is not None and c2 is not None:
+            cd = math.hypot(c1[0] - c2[0], c1[1] - c2[1])
+            if min(abs(cd - (c1[2] + c2[2])), abs(cd - abs(c1[2] - c2[2]))) > _INTENT_LINEAR_TOL_M:
+                return False
+    elif ctype == "symmetric" and len(res) >= 3:
+        ax = _prim_line_geom_m(res[2][1])
+        p1 = _prim_point_2d_m(res[0][1], res[0][2], is_origin=res[0][0])
+        p2 = _prim_point_2d_m(res[1][1], res[1][2], is_origin=res[1][0])
+        if ax is not None and p1 is not None and p2 is not None:
+            vx, vy = p1[0] - ax[0], p1[1] - ax[1]
+            proj = vx * ax[4] + vy * ax[5]
+            fx, fy = ax[0] + proj * ax[4], ax[1] + proj * ax[5]
+            if math.hypot((2.0 * fx - p1[0]) - p2[0], (2.0 * fy - p1[1]) - p2[1]) > _INTENT_LINEAR_TOL_M:
+                return False
+    return True
+
+
+def _intent_dim_ok(dim: dict[str, Any], by_eid: dict[str, dict[str, Any]]) -> bool:
+    dtype = dim.get("type")
+    fval = float(dim.get("value", 0.0))
+    if not math.isfinite(fval) or fval <= 0.0:
+        return False
+    refs = dim.get("refs") or []
+    res: list[tuple[bool, dict[str, Any] | None, str]] = []
+    for r in refs:
+        eid = str(r.get("eid") or "")
+        role = str(r.get("point", "whole"))
+        if eid == "@origin":
+            res.append((True, None, "center"))
+        elif eid in by_eid:
+            res.append((False, by_eid[eid], role))
+        else:
+            return False
+    if dtype == "length" and len(res) == 1:
+        lg = _prim_line_geom_m(res[0][1])
+        if lg is not None and abs(lg[6] - fval) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif dtype == "radius" and len(res) == 1:
+        cg = _prim_circle_geom_m(res[0][1])
+        if cg is not None and abs(cg[2] - fval) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif dtype == "diameter" and len(res) == 1:
+        cg = _prim_circle_geom_m(res[0][1])
+        if cg is not None and abs(2.0 * cg[2] - fval) > _INTENT_LINEAR_TOL_M:
+            return False
+    elif dtype in ("distance", "horizontal_distance", "vertical_distance") and len(res) == 2:
+        r0_wl = (not res[0][0]) and isinstance(res[0][1], dict) and res[0][1].get("kind") == "line" and res[0][2] == "whole"
+        r1_wl = (not res[1][0]) and isinstance(res[1][1], dict) and res[1][1].get("kind") == "line" and res[1][2] == "whole"
+        if not (r0_wl or r1_wl):
+            p1 = _prim_point_2d_m(res[0][1], res[0][2], is_origin=res[0][0])
+            p2 = _prim_point_2d_m(res[1][1], res[1][2], is_origin=res[1][0])
+            if p1 is not None and p2 is not None:
+                if dtype == "distance":
+                    measured = math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+                elif dtype == "horizontal_distance":
+                    measured = abs(p1[0] - p2[0])
+                else:
+                    measured = abs(p1[1] - p2[1])
+                if abs(measured - fval) > _INTENT_LINEAR_TOL_M:
+                    return False
+    elif dtype == "line_distance" and len(res) == 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None and abs(l1[4] * l2[5] - l1[5] * l2[4]) <= _INTENT_ANGLE_TOL_RAD:
+            if abs(_pt_to_inf_line_m((l2[0], l2[1]), l1) - fval) > _INTENT_LINEAR_TOL_M:
+                return False
+    elif dtype == "angle" and len(res) == 2:
+        l1, l2 = _prim_line_geom_m(res[0][1]), _prim_line_geom_m(res[1][1])
+        if l1 is not None and l2 is not None:
+            dot = max(-1.0, min(1.0, l1[4] * l2[4] + l1[5] * l2[5]))
+            ang = math.acos(dot)
+            if min(abs(ang - fval), abs((math.pi - ang) - fval)) > _INTENT_ANGLE_TOL_RAD:
+                return False
+    return True
+
+
+def _sanitize_dim_constraint_name(raw_name: str, fallback_idx: int) -> str:
+    import re
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", raw_name.strip())
+    slug = re.sub(r"_+", "_", slug).strip("_")
+    return slug if slug else f"dim_{fallback_idx}"
+
+
+def _build_constrained_sketch_object(
+    doc: Any,
+    sk_node: dict[str, Any],
+    *,
+    body: Any = None,
+    apply_intent: bool = True,
+) -> tuple[Any, list[Part.Wire], Any, dict[str, Any]]:
+    """Two-phase safe Sketcher builder with single-constraint <= 1e-6 m rollback sandbox."""
+    import Sketcher
+
+    frame = _sketch_frame(sk_node)
+    origin_mm, xdir, ydir, normal = frame
+    sk_id = str(sk_node.get("id") or "Sketch")
+    pl = App.Placement(
+        App.Vector(*origin_mm),
+        App.Rotation(App.Vector(*xdir), App.Vector(*ydir), App.Vector(*normal), "ZXY"),
+    )
+    if body is not None:
+        sk = body.newObject("Sketcher::SketchObject", sk_id)
+    else:
+        sk = doc.addObject("Sketcher::SketchObject", sk_id)
+    sk.Placement = pl
+
+    # Stage A: exact coordinate placement (full float64 precision)
+    profile = sk_node.get("profile") or []
+    eid_map: dict[str, tuple[int, str, bool, dict[str, Any]]] = {}
+    idx_to_eid: dict[int, str] = {}
+    geo_records: list[tuple[int, str]] = []  # (geo_id, kind)
+
+    for pidx, prim in enumerate(profile):
+        if not isinstance(prim, dict):
+            continue
+        is_c = bool(prim.get("construction", False))
+        kind = str(prim.get("kind") or "")
+        eid = str(prim.get("eid") or f"__p{pidx}")
+        idx_to_eid[pidx] = eid
+        rev_ep = False
+
+        if kind == "line":
+            p1 = App.Vector(float(prim["x1"]) * M_TO_MM, float(prim["y1"]) * M_TO_MM, 0.0)
+            p2 = App.Vector(float(prim["x2"]) * M_TO_MM, float(prim["y2"]) * M_TO_MM, 0.0)
+            if p1.distanceToPoint(p2) <= 1e-9:
+                continue
+            gid = sk.addGeometry(Part.LineSegment(p1, p2), is_c)
+            eid_map[eid] = (gid, "line", False, prim)
+            geo_records.append((gid, "line"))
+        elif kind == "circle":
+            cx = float(prim.get("cx", 0.0)) * M_TO_MM
+            cy = float(prim.get("cy", 0.0)) * M_TO_MM
+            r_mm = (float(prim["radius"]) if "radius" in prim else float(prim["diameter"]) * 0.5) * M_TO_MM
+            gid = sk.addGeometry(Part.Circle(App.Vector(cx, cy, 0.0), App.Vector(0.0, 0.0, 1.0), r_mm), is_c)
+            eid_map[eid] = (gid, "circle", False, prim)
+            geo_records.append((gid, "circle"))
+        elif kind == "arc":
+            if all(k in prim for k in ("cx", "cy", "x1", "y1", "x2", "y2")):
+                cx_mm = float(prim["cx"]) * M_TO_MM
+                cy_mm = float(prim["cy"]) * M_TO_MM
+                x1_mm, y1_mm = float(prim["x1"]) * M_TO_MM, float(prim["y1"]) * M_TO_MM
+                x2_mm, y2_mm = float(prim["x2"]) * M_TO_MM, float(prim["y2"]) * M_TO_MM
+                r_mm = math.hypot(x1_mm - cx_mm, y1_mm - cy_mm)
+                a1 = math.atan2(y1_mm - cy_mm, x1_mm - cx_mm)
+                a2 = math.atan2(y2_mm - cy_mm, x2_mm - cx_mm)
+                dir_val = int(prim.get("dir", 1))
+                if dir_val >= 0:
+                    start_a, end_a = a1, a2
+                    rev_ep = False
+                else:
+                    start_a, end_a = a2, a1
+                    rev_ep = True
+                arc_g = Part.ArcOfCircle(
+                    Part.Circle(App.Vector(cx_mm, cy_mm, 0.0), App.Vector(0.0, 0.0, 1.0), r_mm),
+                    start_a,
+                    end_a,
+                )
+            elif all(k in prim for k in ("x1", "y1", "xm", "ym", "x2", "y2")):
+                p1 = App.Vector(float(prim["x1"]) * M_TO_MM, float(prim["y1"]) * M_TO_MM, 0.0)
+                pm = App.Vector(float(prim["xm"]) * M_TO_MM, float(prim["ym"]) * M_TO_MM, 0.0)
+                p2 = App.Vector(float(prim["x2"]) * M_TO_MM, float(prim["y2"]) * M_TO_MM, 0.0)
+                arc_g = Part.ArcOfCircle(p1, pm, p2)
+                rev_ep = arc_g.StartPoint.distanceToPoint(p1) > arc_g.EndPoint.distanceToPoint(p1)
+            else:
+                cx_mm = float(prim.get("cx", 0.0)) * M_TO_MM
+                cy_mm = float(prim.get("cy", 0.0)) * M_TO_MM
+                r_mm = float(prim["radius"]) * M_TO_MM
+                a1, a2 = float(prim["start_angle"]), float(prim["end_angle"])
+                arc_g = Part.ArcOfCircle(
+                    Part.Circle(App.Vector(cx_mm, cy_mm, 0.0), App.Vector(0.0, 0.0, 1.0), r_mm),
+                    a1,
+                    a2,
+                )
+            gid = sk.addGeometry(arc_g, is_c)
+            eid_map[eid] = (gid, "arc", rev_ep, prim)
+            geo_records.append((gid, "arc"))
+        elif kind == "arc_3point":
+            p1 = App.Vector(float(prim["x1"]) * M_TO_MM, float(prim["y1"]) * M_TO_MM, 0.0)
+            pm = App.Vector(float(prim["xm"]) * M_TO_MM, float(prim["ym"]) * M_TO_MM, 0.0)
+            p2 = App.Vector(float(prim["x2"]) * M_TO_MM, float(prim["y2"]) * M_TO_MM, 0.0)
+            arc_g = Part.ArcOfCircle(p1, pm, p2)
+            rev_ep = arc_g.StartPoint.distanceToPoint(p1) > arc_g.EndPoint.distanceToPoint(p1)
+            gid = sk.addGeometry(arc_g, is_c)
+            eid_map[eid] = (gid, "arc", rev_ep, prim)
+            geo_records.append((gid, "arc"))
+        elif kind == "rectangle":
+            cx_mm = float(prim.get("cx", 0.0)) * M_TO_MM
+            cy_mm = float(prim.get("cy", 0.0)) * M_TO_MM
+            hw = float(prim["width"]) * 0.5 * M_TO_MM
+            hh = float(prim["height"]) * 0.5 * M_TO_MM
+            rpts = [
+                App.Vector(cx_mm - hw, cy_mm - hh, 0.0),
+                App.Vector(cx_mm + hw, cy_mm - hh, 0.0),
+                App.Vector(cx_mm + hw, cy_mm + hh, 0.0),
+                App.Vector(cx_mm - hw, cy_mm + hh, 0.0),
+            ]
+            for i in range(4):
+                gid = sk.addGeometry(Part.LineSegment(rpts[i], rpts[(i + 1) % 4]), is_c)
+                geo_records.append((gid, "line"))
+                if i == 0:
+                    eid_map[eid] = (gid, "rectangle", False, prim)
+        elif kind == "ellipse":
+            cx_mm = float(prim.get("cx", 0.0)) * M_TO_MM
+            cy_mm = float(prim.get("cy", 0.0)) * M_TO_MM
+            p1 = App.Vector(float(prim["x1"]) * M_TO_MM, float(prim["y1"]) * M_TO_MM, 0.0)
+            p2 = App.Vector(float(prim["x2"]) * M_TO_MM, float(prim["y2"]) * M_TO_MM, 0.0)
+            c_v = App.Vector(cx_mm, cy_mm, 0.0)
+            v1, v2 = p1.sub(c_v), p2.sub(c_v)
+            if v1.Length >= v2.Length:
+                maj_r, min_r, maj_d = v1.Length, v2.Length, v1
+            else:
+                maj_r, min_r, maj_d = v2.Length, v1.Length, v2
+            ell = Part.Ellipse(c_v, maj_r, min_r)
+            if maj_d.Length > 1e-9:
+                ang = math.atan2(maj_d.y, maj_d.x)
+                ell.rotate(App.Placement(c_v, App.Rotation(App.Vector(0, 0, 1), math.degrees(ang))))
+            gid = sk.addGeometry(ell, is_c)
+            eid_map[eid] = (gid, "ellipse", False, prim)
+            geo_records.append((gid, "ellipse"))
+        elif kind == "spline":
+            raw_pts = prim.get("points") or prim.get("through_points") or []
+            if raw_pts and isinstance(raw_pts[0], (int, float)):
+                pairs = [(raw_pts[i], raw_pts[i + 1]) for i in range(0, len(raw_pts) - 1, 2)]
+            else:
+                pairs = [(p[0], p[1]) for p in raw_pts]
+            spts = [App.Vector(float(p[0]) * M_TO_MM, float(p[1]) * M_TO_MM, 0.0) for p in pairs]
+            bs = Part.BSplineCurve()
+            bs.interpolate(spts, PeriodicFlag=bool(prim.get("closed", False)))
+            gid = sk.addGeometry(bs, is_c)
+            eid_map[eid] = (gid, "spline", False, prim)
+            geo_records.append((gid, "spline"))
+
+    sk.solve()
+    constr_flags = [bool(sk.getConstruction(i)) for i in range(sk.GeometryCount)]
+
+    # Baseline coordinate snapshot for frozen <= 1e-6 m (1e-3 mm) rollback check
+    def _snapshot_coords() -> tuple[list[tuple[int, int, App.Vector]], list[tuple[int, float]]]:
+        pts_s: list[tuple[int, int, App.Vector]] = []
+        rad_s: list[tuple[int, float]] = []
+        for gid, gkind in geo_records:
+            if gkind == "line":
+                pts_s.append((gid, 1, sk.getPoint(gid, 1)))
+                pts_s.append((gid, 2, sk.getPoint(gid, 2)))
+            elif gkind == "circle":
+                pts_s.append((gid, 3, sk.getPoint(gid, 3)))
+                rad_s.append((gid, float(sk.Geometry[gid].Radius)))
+            elif gkind == "arc":
+                pts_s.append((gid, 1, sk.getPoint(gid, 1)))
+                pts_s.append((gid, 2, sk.getPoint(gid, 2)))
+                pts_s.append((gid, 3, sk.getPoint(gid, 3)))
+                rad_s.append((gid, float(sk.Geometry[gid].Radius)))
+        return pts_s, rad_s
+
+    base_pts, base_rads = _snapshot_coords()
+
+    def _max_disp_mm() -> float:
+        md = 0.0
+        for gid, pid, bpt in base_pts:
+            d = sk.getPoint(gid, pid).distanceToPoint(bpt)
+            if d > md:
+                md = d
+        for gid, brad in base_rads:
+            d = abs(float(sk.Geometry[gid].Radius) - brad)
+            if d > md:
+                md = d
+        return md
+
+    def _resolve_ref(ref_obj: dict[str, Any]) -> tuple[int, int, str, bool] | None:
+        eid = str(ref_obj.get("eid") or "")
+        role = str(ref_obj.get("point", "whole"))
+        if eid == "@origin":
+            return (-1, 1, "origin", False)
+        if eid not in eid_map:
+            return None
+        gid, gkind, rev_ep, _ = eid_map[eid]
+        if role == "whole":
+            return (gid, 0, gkind, rev_ep)
+        if role == "center":
+            return (gid, 3, gkind, rev_ep)
+        if role == "start":
+            return (gid, 2 if rev_ep else 1, gkind, rev_ep)
+        if role == "end":
+            return (gid, 1 if rev_ep else 2, gkind, rev_ep)
+        return None  # Unsupported role (e.g. *_tangent, mid) — never approximate!
+
+    def _raw_item_refs(item: dict[str, Any], is_constraint: bool) -> list[dict[str, Any]]:
+        if isinstance(item.get("refs"), list) and item["refs"]:
+            return [r for r in item["refs"] if isinstance(r, dict)]
+        out_r: list[dict[str, Any]] = []
+        keys = ("entity_index", "entity_index1", "entity_index2") if is_constraint else ("entity_index", "entity_index2")
+        for k in keys:
+            if k in item and isinstance(item[k], int) and item[k] in idx_to_eid:
+                out_r.append({"eid": idx_to_eid[item[k]], "point": "whole"})
+        return out_r
+
+    def _try_apply_atomic(
+        c_objs: list[Any],
+        *,
+        rename_to: str | None = None,
+    ) -> bool:
+        if not c_objs:
+            return False
+        saved_geoms = [g.copy() for g in sk.Geometry]
+        added: list[int] = []
+        try:
+            for co in c_objs:
+                added.append(sk.addConstraint(co))
+            rc = sk.solve()
+            has_bad = (
+                rc != 0
+                or bool(getattr(sk, "ConflictingConstraints", []))
+                or bool(getattr(sk, "RedundantConstraints", []))
+                or bool(getattr(sk, "PartiallyRedundantConstraints", []))
+                or bool(getattr(sk, "MalformedConstraints", []))
+            )
+            disp = _max_disp_mm() if not has_bad else float("inf")
+            if has_bad or disp > _ROLLBACK_DISP_MM:
+                for idx_del in sorted(added, reverse=True):
+                    sk.delConstraint(idx_del)
+                sk.Geometry = saved_geoms
+                for i, fl in enumerate(constr_flags):
+                    sk.setConstruction(i, fl)
+                sk.solve()
+                return False
+            if rename_to and len(added) == 1:
+                sk.renameConstraint(added[0], rename_to)
+            return True
+        except Exception:
+            for idx_del in sorted(added, reverse=True):
+                try:
+                    sk.delConstraint(idx_del)
+                except Exception:
+                    pass
+            try:
+                sk.Geometry = saved_geoms
+                for i, fl in enumerate(constr_flags):
+                    sk.setConstruction(i, fl)
+                sk.solve()
+            except Exception:
+                pass
+            return False
+
+    summary = sk_node.get("intent_summary") if isinstance(sk_node.get("intent_summary"), dict) else {}
+    in_constrs = sk_node.get("constraints") if isinstance(sk_node.get("constraints"), list) else []
+    in_dims = sk_node.get("dimensions") if isinstance(sk_node.get("dimensions"), list) else []
+
+    c_retained = 0
+    c_rolled_back = 0
+    d_retained = 0
+    d_rolled_back = 0
+
+    def _prio(c: dict[str, Any]) -> int:
+        t = str(c.get("type") or "")
+        if t == "coincident":
+            return 0
+        if t in ("horizontal", "vertical"):
+            return 1
+        if t in ("tangent", "parallel", "perpendicular"):
+            return 2
+        return 3
+
+    # Detect canonical endpoint-tangent pairs: FreeCAD Sketcher treats separate
+    # Coincident(l.p, a.q) + Tangent(l, a) as redundant, so use Tangent(l.p, a.q).
+    tangent_pairs: dict[frozenset[tuple[int, int]], tuple[int, int, int, int]] = {}
+    if apply_intent and in_constrs:
+        for _c in in_constrs:
+            if not isinstance(_c, dict) or str(_c.get("type") or "") != "tangent":
+                continue
+            _rr = _raw_item_refs(_c, True)
+            if len(_rr) != 2:
+                continue
+            _r0, _r1 = _resolve_ref(_rr[0]), _resolve_ref(_rr[1])
+            if _r0 is None or _r1 is None:
+                continue
+            g0, _, k0, _ = _r0
+            g1, _, k1, _ = _r1
+            if g0 < 0 or g1 < 0:
+                continue
+            cands_0 = (1, 2) if k0 in ("line", "arc") else ()
+            cands_1 = (1, 2) if k1 in ("line", "arc") else ()
+            best_pair: tuple[int, int] | None = None
+            best_d = _ROLLBACK_DISP_MM
+            for p0 in cands_0:
+                pt0 = sk.getPoint(g0, p0)
+                for p1 in cands_1:
+                    d = pt0.distanceToPoint(sk.getPoint(g1, p1))
+                    if d <= best_d:
+                        best_d = d
+                        best_pair = (p0, p1)
+            if best_pair is not None:
+                key = frozenset(((g0, best_pair[0]), (g1, best_pair[1])))
+                tangent_pairs[key] = (g0, best_pair[0], g1, best_pair[1])
+
+    superseded_coinc_keys: set[frozenset[tuple[int, int]]] = set()
+
+    if apply_intent and (in_constrs or in_dims):
+        for c in sorted((x for x in in_constrs if isinstance(x, dict)), key=_prio):
+            ctype = str(c.get("type") or "")
+            raw_r = _raw_item_refs(c, True)
+            ok_c = False
+            if ctype == "symmetric" and len(raw_r) == 3:
+                ax_r = _resolve_ref(raw_r[2])
+                e1 = str(raw_r[0].get("eid") or "")
+                e2 = str(raw_r[1].get("eid") or "")
+                r1_role = str(raw_r[0].get("point", "whole"))
+                r2_role = str(raw_r[1].get("point", "whole"))
+                if ax_r is not None and ax_r[2] == "line":
+                    ax_g = ax_r[0]
+                    if r1_role == "mid" and r2_role == "mid" and e1 in eid_map and e2 in eid_map:
+                        g1, k1, _, _ = eid_map[e1]
+                        g2, k2, _, _ = eid_map[e2]
+                        if k1 == "line" and k2 == "line":
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("Symmetric", g1, 1, g2, 2, ax_g)])
+                            if not ok_c:
+                                ok_c = _try_apply_atomic([Sketcher.Constraint("Symmetric", g1, 1, g2, 1, ax_g)])
+                    else:
+                        p1r, p2r = _resolve_ref(raw_r[0]), _resolve_ref(raw_r[1])
+                        if p1r is not None and p2r is not None and p1r[1] != 0 and p2r[1] != 0:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("Symmetric", p1r[0], p1r[1], p2r[0], p2r[1], ax_g)])
+            elif ctype == "midpoint" and len(raw_r) == 2:
+                r0, r1 = _resolve_ref(raw_r[0]), _resolve_ref(raw_r[1])
+                if r0 is not None and r1 is not None:
+                    if r0[1] != 0 and r1[2] == "line":
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Symmetric", r1[0], 1, r1[0], 2, r0[0], r0[1])])
+                    elif r1[1] != 0 and r0[2] == "line":
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Symmetric", r0[0], 1, r0[0], 2, r1[0], r1[1])])
+            else:
+                res = [_resolve_ref(rr) for rr in raw_r]
+                if all(r is not None for r in res):
+                    if ctype == "coincident" and len(res) == 2:
+                        r0, r1 = res[0], res[1]
+                        if r0[1] != 0 and r1[1] != 0:
+                            ck = frozenset(((r0[0], r0[1]), (r1[0], r1[1])))
+                            if ck in tangent_pairs:
+                                # Defer to canonical endpoint-Tangent constraint
+                                superseded_coinc_keys.add(ck)
+                                ok_c = True
+                            else:
+                                ok_c = _try_apply_atomic([Sketcher.Constraint("Coincident", r0[0], r0[1], r1[0], r1[1])])
+                    elif ctype == "concentric" and len(res) == 2:
+                        r0, r1 = res[0], res[1]
+                        p0 = 3 if r0[2] in ("circle", "arc") else r0[1]
+                        p1 = 3 if r1[2] in ("circle", "arc") else r1[1]
+                        if p0 != 0 and p1 != 0:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("Coincident", r0[0], p0, r1[0], p1)])
+                    elif ctype in ("horizontal", "vertical"):
+                        fc_t = "Horizontal" if ctype == "horizontal" else "Vertical"
+                        if len(res) == 1 and res[0][2] == "line":
+                            ok_c = _try_apply_atomic([Sketcher.Constraint(fc_t, res[0][0])])
+                        elif len(res) == 2 and res[0][1] != 0 and res[1][1] != 0:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint(fc_t, res[0][0], res[0][1], res[1][0], res[1][1])])
+                    elif ctype == "tangent" and len(res) == 2:
+                        r0, r1 = res[0], res[1]
+                        ep_match = None
+                        for ck, tup in tangent_pairs.items():
+                            if (tup[0], tup[2]) == (r0[0], r1[0]) or (tup[0], tup[2]) == (r1[0], r0[0]):
+                                ep_match = tup
+                                break
+                        if ep_match is not None:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("Tangent", ep_match[0], ep_match[1], ep_match[2], ep_match[3])])
+                        else:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("Tangent", r0[0], r1[0])])
+                    elif ctype == "parallel" and len(res) == 2:
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Parallel", res[0][0], res[1][0])])
+                    elif ctype == "perpendicular" and len(res) == 2:
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Perpendicular", res[0][0], res[1][0])])
+                    elif ctype in ("equal", "equal_length", "equal_radius") and len(res) == 2:
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Equal", res[0][0], res[1][0])])
+                    elif ctype == "collinear" and len(res) == 2:
+                        ok_c = _try_apply_atomic([
+                            Sketcher.Constraint("Parallel", res[0][0], res[1][0]),
+                            Sketcher.Constraint("PointOnObject", res[0][0], 1, res[1][0]),
+                        ])
+                    elif ctype == "point_on" and len(res) == 2:
+                        r0, r1 = res[0], res[1]
+                        if r0[1] != 0:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("PointOnObject", r0[0], r0[1], r1[0])])
+                        elif r1[1] != 0:
+                            ok_c = _try_apply_atomic([Sketcher.Constraint("PointOnObject", r1[0], r1[1], r0[0])])
+                    elif ctype == "fix" and len(res) == 1:
+                        # Red Line #2: Block only when IR explicitly carries fix!
+                        ok_c = _try_apply_atomic([Sketcher.Constraint("Block", res[0][0])])
+
+            if ok_c:
+                c_retained += 1
+            else:
+                c_rolled_back += 1
+
+        used_dim_names: set[str] = set()
+        for didx, dim in enumerate(in_dims, 1):
+            if not isinstance(dim, dict):
+                continue
+            dtype = str(dim.get("type") or "")
+            raw_val = float(dim.get("value", 0.0))
+            if not math.isfinite(raw_val) or raw_val <= 0.0:
+                d_rolled_back += 1
+                continue
+            raw_r = _raw_item_refs(dim, False)
+            res = [_resolve_ref(rr) for rr in raw_r]
+            raw_name = str(dim.get("name") or dim.get("id") or f"dim_{didx}")
+            sname = _sanitize_dim_constraint_name(raw_name, didx)
+            while sname in used_dim_names:
+                sname = f"{sname}_{didx}"
+            used_dim_names.add(sname)
+            rename_key = f"{sk.Name}__{sname}"
+            ok_d = False
+
+            if all(r is not None for r in res):
+                if dtype == "radius" and len(res) == 1 and res[0][2] in ("circle", "arc"):
+                    ok_d = _try_apply_atomic(
+                        [Sketcher.Constraint("Radius", res[0][0], raw_val * M_TO_MM)],
+                        rename_to=rename_key,
+                    )
+                elif dtype == "diameter" and len(res) == 1 and res[0][2] in ("circle", "arc"):
+                    ok_d = _try_apply_atomic(
+                        [Sketcher.Constraint("Diameter", res[0][0], raw_val * M_TO_MM)],
+                        rename_to=rename_key,
+                    )
+                elif dtype == "length" and len(res) == 1 and res[0][2] == "line":
+                    ok_d = _try_apply_atomic(
+                        [Sketcher.Constraint("Distance", res[0][0], 1, res[0][0], 2, raw_val * M_TO_MM)],
+                        rename_to=rename_key,
+                    )
+                elif dtype == "distance" and len(res) == 2:
+                    r0, r1 = res[0], res[1]
+                    if r0[1] != 0 and r1[1] != 0:
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                    elif r0[1] != 0 and r1[2] == "line":
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                    elif r1[1] != 0 and r0[2] == "line":
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                elif dtype in ("horizontal_distance", "vertical_distance") and len(res) == 2:
+                    fc_t = "DistanceX" if dtype == "horizontal_distance" else "DistanceY"
+                    r0, r1 = res[0], res[1]
+                    if r0[1] != 0 and r1[1] != 0:
+                        pt0 = App.Vector(0, 0, 0) if r0[0] == -1 else sk.getPoint(r0[0], r0[1])
+                        pt1 = App.Vector(0, 0, 0) if r1[0] == -1 else sk.getPoint(r1[0], r1[1])
+                        delta = (pt1.x - pt0.x) if dtype == "horizontal_distance" else (pt1.y - pt0.y)
+                        if delta < 0.0:
+                            r0, r1 = r1, r0
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint(fc_t, r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                elif dtype == "line_distance" and len(res) == 2 and res[0][2] == "line" and res[1][2] == "line":
+                    ok_d = _try_apply_atomic(
+                        [Sketcher.Constraint("Distance", res[0][0], 1, res[1][0], raw_val * M_TO_MM)],
+                        rename_to=rename_key,
+                    )
+                elif dtype == "angle" and len(res) == 2 and res[0][2] == "line" and res[1][2] == "line":
+                    g1, g2 = res[0][0], res[1][0]
+                    for cand in (
+                        Sketcher.Constraint("Angle", g1, g2, raw_val),
+                        Sketcher.Constraint("Angle", g1, 1, g2, 1, raw_val),
+                        Sketcher.Constraint("Angle", g1, 2, g2, 1, raw_val),
+                        Sketcher.Constraint("Angle", g1, 1, g2, 2, raw_val),
+                    ):
+                        if _try_apply_atomic([cand], rename_to=rename_key):
+                            ok_d = True
+                            break
+
+            if ok_d:
+                d_retained += 1
+            else:
+                d_rolled_back += 1
+
+    doc.recompute()
+    max_disp_m = _clean_zero(_max_disp_mm() * 1e-3)
+    if apply_intent and (in_constrs or in_dims) and sk.Shape is not None and not sk.Shape.isNull() and sk.Shape.Edges:
+        edges_w = list(sk.Shape.Edges)
+        wires = [Part.Wire(g) for g in Part.sortEdges(edges_w)] if edges_w else []
+    else:
+        wires, _ = _build_sketch_wires(sk_node)
+
+    sk_metrics = {
+        "sketch_id": sk_id,
+        "apply_intent": bool(apply_intent),
+        "dof": int(getattr(sk, "DoF", -1)),
+        "fully_constrained": bool(getattr(sk, "FullyConstrained", False)),
+        "max_displacement_m": max_disp_m,
+        "signed_area_m2": _sketch_signed_area_m2(wires, frame),
+        "constraints_source": int(summary.get("source_constraint_count") or len(in_constrs)),
+        "constraints_exported": len(in_constrs),
+        "constraints_retained": c_retained,
+        "constraints_rolled_back": c_rolled_back,
+        "dimensions_source": int(summary.get("source_dimension_count") or len(in_dims)),
+        "dimensions_exported": len(in_dims),
+        "dimensions_retained": d_retained,
+        "dimensions_rolled_back": d_rolled_back,
+        "dropped_external_relations": int(summary.get("dropped_external_relations") or 0),
+        "dropped_unsupported_anchors": int(summary.get("dropped_unsupported_anchors") or 0),
+        "auxiliary_added": 0,
+    }
+    return sk, wires, frame, sk_metrics
+
+
+def _aggregate_intent_metrics(per_sketch: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "sketches_total": len(per_sketch),
+        "fully_defined_sketches": sum(1 for s in per_sketch if s.get("fully_constrained")),
+        "constraints_source": sum(int(s.get("constraints_source") or 0) for s in per_sketch),
+        "constraints_exported": sum(int(s.get("constraints_exported") or 0) for s in per_sketch),
+        "constraints_retained": sum(int(s.get("constraints_retained") or 0) for s in per_sketch),
+        "constraints_rolled_back": sum(int(s.get("constraints_rolled_back") or 0) for s in per_sketch),
+        "dimensions_source": sum(int(s.get("dimensions_source") or 0) for s in per_sketch),
+        "dimensions_exported": sum(int(s.get("dimensions_exported") or 0) for s in per_sketch),
+        "dimensions_retained": sum(int(s.get("dimensions_retained") or 0) for s in per_sketch),
+        "dimensions_rolled_back": sum(int(s.get("dimensions_rolled_back") or 0) for s in per_sketch),
+        "dropped_external_relations": sum(int(s.get("dropped_external_relations") or 0) for s in per_sketch),
+        "dropped_unsupported_anchors": sum(int(s.get("dropped_unsupported_anchors") or 0) for s in per_sketch),
+        "auxiliary_added": sum(int(s.get("auxiliary_added") or 0) for s in per_sketch),
+        "sketches": per_sketch,
+    }
+
+
+def _sketch_intent_snapshot(doc: Any) -> dict[str, dict[str, Any]]:
+    snap: dict[str, dict[str, Any]] = {}
+    for obj in doc.Objects:
+        if getattr(obj, "TypeId", "") != "Sketcher::SketchObject":
+            continue
+        pl = _obj_global_placement(obj)
+        frame = (
+            (float(pl.Base.x), float(pl.Base.y), float(pl.Base.z)),
+            tuple(float(c) for c in pl.Rotation.multVec(App.Vector(1, 0, 0))),
+            tuple(float(c) for c in pl.Rotation.multVec(App.Vector(0, 1, 0))),
+            tuple(float(c) for c in pl.Rotation.multVec(App.Vector(0, 0, 1))),
+        )
+        wires: list[Part.Wire] = []
+        if obj.Shape is not None and not obj.Shape.isNull() and obj.Shape.Edges:
+            try:
+                wires = [Part.Wire(g) for g in Part.sortEdges(list(obj.Shape.Edges))]
+            except Exception:
+                wires = []
+        area = _sketch_signed_area_m2(wires, frame)
+        sign = 1 if area > 1e-12 else (-1 if area < -1e-12 else 0)
+        snap[obj.Name] = {
+            "dof": int(getattr(obj, "DoF", -1)),
+            "fully_constrained": bool(getattr(obj, "FullyConstrained", False)),
+            "signed_area_m2": area,
+            "chirality_sign": sign,
+        }
+    return snap
+
+
+def _compile_part_shape(
+    graph: dict[str, Any],
+    *,
+    doc: Any = None,
+    apply_sketch_intent: bool = True,
+    intent_collector: list[dict[str, Any]] | None = None,
+) -> tuple[Part.Shape, list[dict[str, Any]]]:
     basis = str(graph.get("extrude_direction_basis", "sketch_frame"))
     nodes = graph.get("nodes") or []
     nodes_by_id: dict[str, dict[str, Any]] = {}
@@ -582,7 +1460,50 @@ def _compile_part_shape(graph: dict[str, Any]) -> tuple[Part.Shape, list[dict[st
         nodes_by_id[nid] = node
 
         if ntype == "sketch":
-            sketches[nid] = _build_sketch_wires(node)
+            has_intent_fields = bool(
+                node.get("constraints") or node.get("dimensions") or node.get("intent_summary")
+            )
+            if has_intent_fields:
+                temp_doc = doc if doc is not None else App.newDocument("TmpIntentSketch")
+                sk_tmp = None
+                try:
+                    sk_tmp, wires, frame, sk_m = _build_constrained_sketch_object(
+                        temp_doc, node, apply_intent=apply_sketch_intent
+                    )
+                    sketches[nid] = (wires, frame)
+                    if intent_collector is not None:
+                        intent_collector.append(sk_m)
+                finally:
+                    if doc is None:
+                        App.closeDocument(temp_doc.Name)
+                    elif sk_tmp is not None:
+                        try:
+                            temp_doc.removeObject(sk_tmp.Name)
+                        except Exception:
+                            pass
+            else:
+                wires, frame = _build_sketch_wires(node)
+                sketches[nid] = (wires, frame)
+                if intent_collector is not None:
+                    intent_collector.append({
+                        "sketch_id": nid,
+                        "apply_intent": bool(apply_sketch_intent),
+                        "dof": -1,
+                        "fully_constrained": False,
+                        "max_displacement_m": 0.0,
+                        "signed_area_m2": _sketch_signed_area_m2(wires, frame),
+                        "constraints_source": 0,
+                        "constraints_exported": 0,
+                        "constraints_retained": 0,
+                        "constraints_rolled_back": 0,
+                        "dimensions_source": 0,
+                        "dimensions_exported": 0,
+                        "dimensions_retained": 0,
+                        "dimensions_rolled_back": 0,
+                        "dropped_external_relations": 0,
+                        "dropped_unsupported_anchors": 0,
+                        "auxiliary_added": 0,
+                    })
 
         elif ntype == "box":
             w_mm = float(node["width"]) * M_TO_MM
@@ -3003,6 +3924,138 @@ def _try_build_parametric_surface_extrude(doc: Any, graph: dict[str, Any]) -> tu
     return ext.Name, [{"node_id": str(ext_n["id"]), "kind": "parametric_surface_extrude"}]
 
 
+def _try_build_parametric_sketch_intent_part(
+    doc: Any,
+    graph: dict[str, Any],
+    *,
+    apply_sketch_intent: bool = True,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]] | None:
+    """Build native PartDesign::Body preserving constrained sketches for L4 edits."""
+    if not apply_sketch_intent:
+        return None
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if not nodes:
+        return None
+    has_intent = any(
+        n.get("type") == "sketch" and (n.get("constraints") or n.get("dimensions"))
+        for n in nodes
+    )
+    if not has_intent:
+        return None
+    allowed_types = {"sketch", "extrude", "fillet", "chamfer"}
+    if any(n.get("type") not in allowed_types for n in nodes):
+        return None
+    for n in nodes:
+        if n.get("type") == "extrude":
+            end_c = str(n.get("end") or n.get("end_condition") or "blind")
+            if end_c not in ("blind", "mid_plane", "through_all"):
+                return None
+
+    created_names: list[str] = []
+    body = doc.addObject("PartDesign::Body", "Body")
+    created_names.append(body.Name)
+    doc.recompute()
+    try:
+        sk_objs: dict[str, Any] = {}
+        sk_nodes_by_id: dict[str, dict[str, Any]] = {}
+        per_sketch: list[dict[str, Any]] = []
+        last_feat: Any = None
+        basis = str(graph.get("extrude_direction_basis", "sketch_frame"))
+        notes: list[dict[str, Any]] = []
+
+        for node in nodes:
+            ntype = str(node.get("type") or "")
+            nid = str(node.get("id") or "")
+            if ntype == "sketch":
+                sk, _wires, _frame, sk_m = _build_constrained_sketch_object(
+                    doc, node, body=body, apply_intent=True
+                )
+                sk_objs[nid] = sk
+                sk_nodes_by_id[nid] = node
+                per_sketch.append(sk_m)
+                notes.append({"node_id": nid, "kind": "sketch_intent_applied", "dof": sk_m["dof"]})
+            elif ntype == "extrude":
+                sk_id = str(node["sketch"])
+                sk = sk_objs[sk_id]
+                sk_node = sk_nodes_by_id[sk_id]
+                frame = _sketch_frame(sk_node)
+                _, _, _, sk_norm = frame
+                ext_dir = _resolve_extrude_dir(node, sk_node, basis)
+                dot_n = _v_dot(ext_dir, sk_norm)
+                op = str(node.get("operation", "boss"))
+                end_c = str(node.get("end") or node.get("end_condition") or "blind")
+                if op == "boss":
+                    feat = body.newObject("PartDesign::Pad", nid)
+                    feat.Profile = sk
+                    feat.Reversed = (dot_n < 0.0)
+                else:
+                    feat = body.newObject("PartDesign::Pocket", nid)
+                    feat.Profile = sk
+                    # Pocket cuts along -normal by default in PartDesign
+                    feat.Reversed = (dot_n > 0.0)
+                if end_c == "mid_plane":
+                    if "SideType" in feat.PropertiesList:
+                        feat.SideType = "Symmetric"
+                    else:
+                        feat.Midplane = True
+                    feat.Length = float(node["depth"]) * M_TO_MM
+                elif end_c == "through_all":
+                    feat.Type = "ThroughAll"
+                else:
+                    feat.Type = "Length"
+                    feat.Length = float(node["depth"]) * M_TO_MM
+                doc.recompute()
+                last_feat = feat
+            elif ntype == "fillet" and last_feat is not None:
+                edges = _match_edges(last_feat.Shape, node.get("edges") or [])
+                edge_names = [
+                    f"Edge{i}"
+                    for i, se in enumerate(last_feat.Shape.Edges, 1)
+                    if any(se.isSame(me) for me in edges)
+                ]
+                feat = body.newObject("PartDesign::Fillet", nid)
+                feat.Base = (last_feat, edge_names)
+                feat.Radius = float(node["radius"]) * M_TO_MM
+                doc.recompute()
+                last_feat = feat
+            elif ntype == "chamfer" and last_feat is not None:
+                edges = _match_edges(last_feat.Shape, node.get("edges") or [])
+                edge_names = [
+                    f"Edge{i}"
+                    for i, se in enumerate(last_feat.Shape.Edges, 1)
+                    if any(se.isSame(me) for me in edges)
+                ]
+                feat = body.newObject("PartDesign::Chamfer", nid)
+                feat.Base = (last_feat, edge_names)
+                feat.Size = float(node["distance"]) * M_TO_MM
+                doc.recompute()
+                last_feat = feat
+
+        if last_feat is None:
+            raise ValueError("sketch_intent_partdesign produced no features")
+        body.Tip = last_feat
+        doc.recompute()
+        errored = [o.Name for o in body.Group if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])]
+        if errored or body.Shape.isNull() or float(body.Shape.Volume) <= 0.0:
+            raise ValueError(f"sketch_intent_partdesign invalid body: errored={errored}")
+        meta = dict(doc.Meta)
+        meta["crosscad_result_object"] = body.Name
+        meta["crosscad_parametric_mode"] = "sketch_intent_partdesign"
+        doc.Meta = meta
+        return body.Name, notes, _aggregate_intent_metrics(per_sketch)
+    except Exception:
+        for obj in list(getattr(body, "Group", []) or []):
+            try:
+                doc.removeObject(obj.Name)
+            except Exception:
+                pass
+        try:
+            doc.removeObject(body.Name)
+        except Exception:
+            pass
+        return None
+
+
 def _try_build_parametric_surface_offset(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
     """Build associative open planar surface + offset (MVP-09, S02a, S02b)."""
     import Sketcher
@@ -3282,6 +4335,7 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
         sweep_name = doc.Meta.get("crosscad_sweep_object")
         res_obj = doc.getObject(res_name)
         vol_before = float(res_obj.Shape.Volume) * 1e-9 if res_obj and not res_obj.Shape.isNull() else None
+        sk_snap_before = _sketch_intent_snapshot(doc)
 
         params = _collect_editable_params(doc)
         matches = _match_editable_param(params, query)
@@ -3469,6 +4523,30 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             sweep_area = float(reloaded.getObject(sweep_name).Shape.Area) * 1e-6
         after_params = _match_editable_param(_collect_editable_params(reloaded), target["canonical"])
         readback_after_m = float(after_params[0]["value_m"]) if after_params else None
+        sk_snap_after = _sketch_intent_snapshot(reloaded)
+        sketch_invariants: dict[str, Any] | None = None
+        if sk_snap_before or sk_snap_after:
+            common_sks = sorted(set(sk_snap_before) & set(sk_snap_after))
+            chirality_ok = all(
+                sk_snap_before[s]["chirality_sign"] == sk_snap_after[s]["chirality_sign"]
+                for s in common_sks
+            )
+            dof_ok = all(
+                sk_snap_before[s]["dof"] == sk_snap_after[s]["dof"]
+                for s in common_sks
+            )
+            target_sk = target.get("object_name") if target.get("kind") == "sketch_constraint" else (common_sks[0] if common_sks else None)
+            sketch_invariants = {
+                "target_sketch": target_sk,
+                "dof_before": sk_snap_before[target_sk]["dof"] if target_sk in sk_snap_before else None,
+                "dof_after": sk_snap_after[target_sk]["dof"] if target_sk in sk_snap_after else None,
+                "dof_unchanged": dof_ok,
+                "chirality_before": sk_snap_before[target_sk]["chirality_sign"] if target_sk in sk_snap_before else None,
+                "chirality_after": sk_snap_after[target_sk]["chirality_sign"] if target_sk in sk_snap_after else None,
+                "chirality_preserved": chirality_ok,
+                "sketches_before": sk_snap_before,
+                "sketches_after": sk_snap_after,
+            }
         payload = {
             "ok": True,
             "write_called": True,
@@ -3491,6 +4569,8 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             "freecad_version": ".".join(App.Version()[:3]),
             "occt_version": Part.OCC_VERSION,
         }
+        if sketch_invariants is not None:
+            payload["sketch_invariants"] = sketch_invariants
         out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         App.closeDocument(reloaded.Name)
@@ -3759,8 +4839,11 @@ def _extract_edges_profile_si(edges: list[Part.Edge], inv_pl: App.Placement) -> 
     return prims
 
 
-def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
+def _extract_sketch_with_intent(sk: Any) -> dict[str, Any]:
+    """Extract sketch profile (incl. construction), eids, constraints, dimensions, and intent_summary."""
     prims: list[dict[str, Any]] = []
+    geo_to_eid: dict[int, tuple[str, dict[str, Any]]] = {}
+    by_eid: dict[str, dict[str, Any]] = {}
     geoms = getattr(sk, "Geometry", None) or []
     get_constr = getattr(sk, "getConstruction", None)
     for idx, g in enumerate(geoms):
@@ -3770,31 +4853,30 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 is_c = bool(get_constr(idx))
             except Exception:
                 is_c = False
-        if is_c:
-            continue
         tname = type(g).__name__
+        prim: dict[str, Any] | None = None
         if tname == "LineSegment":
             p1, p2 = g.StartPoint, g.EndPoint
             if p1.distanceToPoint(p2) <= 1e-6:
                 continue
-            prims.append({
+            prim = {
                 "kind": "line",
                 "x1": _clean_zero(float(p1.x) * 1e-3),
                 "y1": _clean_zero(float(p1.y) * 1e-3),
                 "x2": _clean_zero(float(p2.x) * 1e-3),
                 "y2": _clean_zero(float(p2.y) * 1e-3),
-            })
+            }
         elif tname == "Circle":
             r_mm = float(g.Radius)
             if r_mm <= 1e-6:
                 continue
             c = g.Center
-            prims.append({
+            prim = {
                 "kind": "circle",
                 "cx": _clean_zero(float(c.x) * 1e-3),
                 "cy": _clean_zero(float(c.y) * 1e-3),
                 "diameter": _clean_zero(r_mm * 2.0 * 1e-3),
-            })
+            }
         elif tname == "ArcOfCircle":
             p1, p2 = g.StartPoint, g.EndPoint
             pm = g.value(0.5 * (float(g.FirstParameter) + float(g.LastParameter)))
@@ -3807,15 +4889,15 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 continue
             cross_z = (pm.x - p1.x) * (p2.y - p1.y) - (pm.y - p1.y) * (p2.x - p1.x)
             if abs(cross_z) <= 1e-9:
-                prims.append({
+                prim = {
                     "kind": "line",
                     "x1": _clean_zero(float(p1.x) * 1e-3),
                     "y1": _clean_zero(float(p1.y) * 1e-3),
                     "x2": _clean_zero(float(p2.x) * 1e-3),
                     "y2": _clean_zero(float(p2.y) * 1e-3),
-                })
+                }
             else:
-                prims.append({
+                prim = {
                     "kind": "arc_3point",
                     "x1": _clean_zero(float(p1.x) * 1e-3),
                     "y1": _clean_zero(float(p1.y) * 1e-3),
@@ -3823,7 +4905,7 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                     "ym": _clean_zero(float(pm.y) * 1e-3),
                     "x2": _clean_zero(float(p2.x) * 1e-3),
                     "y2": _clean_zero(float(p2.y) * 1e-3),
-                })
+                }
         elif tname == "BSplineCurve":
             poles = g.getPoles()
             closed = bool(g.isClosed())
@@ -3835,7 +4917,7 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 u = u0 + (u1 - u0) * (k / denom)
                 pv = g.value(u)
                 pts.append([_clean_zero(float(pv.x) * 1e-3), _clean_zero(float(pv.y) * 1e-3)])
-            prims.append({"kind": "spline", "points": pts, "closed": closed})
+            prim = {"kind": "spline", "points": pts, "closed": closed}
         elif tname == "Ellipse":
             maj = float(g.MajorRadius)
             mnr = float(g.MinorRadius)
@@ -3846,7 +4928,7 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
             yax = g.YAxis
             p1 = c.add(xax * maj)
             p2 = c.add(yax * mnr)
-            prims.append({
+            prim = {
                 "kind": "ellipse",
                 "cx": _clean_zero(float(c.x) * 1e-3),
                 "cy": _clean_zero(float(c.y) * 1e-3),
@@ -3854,11 +4936,313 @@ def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
                 "y1": _clean_zero(float(p1.y) * 1e-3),
                 "x2": _clean_zero(float(p2.x) * 1e-3),
                 "y2": _clean_zero(float(p2.y) * 1e-3),
-            })
+            }
+        if prim is not None:
+            eid = f"e{len(prims) + 1}"
+            prim["eid"] = eid
+            if is_c:
+                prim["construction"] = True
+            prims.append(prim)
+            geo_to_eid[idx] = (eid, prim)
+            by_eid[eid] = prim
 
     if not prims and getattr(sk, "Shape", None) is not None and not sk.Shape.isNull():
-        prims = _extract_edges_profile_si(list(sk.Shape.Edges), _obj_global_placement(sk).inverse())
-    return prims
+        fallback = _extract_edges_profile_si(list(sk.Shape.Edges), _obj_global_placement(sk).inverse())
+        for p in fallback:
+            eid = f"e{len(prims) + 1}"
+            p["eid"] = eid
+            prims.append(p)
+            by_eid[eid] = p
+
+    pos_map = {0: "whole", 1: "start", 2: "end", 3: "center"}
+
+    def _ref_for(geo_id: int, pos_id: int) -> tuple[dict[str, Any] | None, str]:
+        """Return (ref_dict, fail_kind) where fail_kind is ''|'external'|'unsupported'."""
+        if geo_id == -2000:
+            return None, ""
+        if geo_id == -1 and pos_id == 1:
+            return {"eid": "@origin", "point": "center"}, ""
+        if geo_id <= -3:
+            return None, "external"
+        if geo_id in (-1, -2):
+            return None, "unsupported"
+        if geo_id not in geo_to_eid or pos_id not in pos_map:
+            return None, "unsupported"
+        eid, prim = geo_to_eid[geo_id]
+        role = pos_map[pos_id]
+        if role == "whole":
+            return {"eid": eid}, ""
+        return {"eid": eid, "point": role}, ""
+
+    out_constraints: list[dict[str, Any]] = []
+    out_dims: list[dict[str, Any]] = []
+    src_c = 0
+    src_d = 0
+    drop_ext = 0
+    drop_unsup = 0
+    drop_dc = 0
+    drop_dd = 0
+
+    dim_types = {"Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle"}
+    raw_constrs = getattr(sk, "Constraints", None) or []
+
+    for c in raw_constrs:
+        ctype = str(getattr(c, "Type", "") or "")
+        if ctype == "InternalAlignment":
+            continue
+        f_id = int(getattr(c, "First", -2000))
+        f_pos = int(getattr(c, "FirstPos", 0))
+        s_id = int(getattr(c, "Second", -2000))
+        s_pos = int(getattr(c, "SecondPos", 0))
+        t_id = int(getattr(c, "Third", -2000))
+        t_pos = int(getattr(c, "ThirdPos", 0))
+        cval = float(getattr(c, "Value", 0.0))
+        cname = str(getattr(c, "Name", "") or "").strip()
+        driving = bool(getattr(c, "Driving", True))
+
+        if ctype in dim_types:
+            src_d += 1
+            cand_d: dict[str, Any] | None = None
+            fail_k = "unsupported"
+            if ctype in ("Radius", "Diameter"):
+                r0, fk0 = _ref_for(f_id, 0)
+                val_m = abs(cval) * 1e-3
+                if r0 is None:
+                    fail_k = fk0 or "unsupported"
+                elif val_m > 1e-9 and r0.get("eid") != "@origin":
+                    cand_d = {
+                        "type": "radius" if ctype == "Radius" else "diameter",
+                        "value": _clean_zero(val_m),
+                        "unit": "m",
+                        "driving": driving,
+                        "refs": [r0],
+                    }
+            elif ctype == "Distance":
+                val_m = abs(cval) * 1e-3
+                if val_m <= 1e-9:
+                    fail_k = "unsupported"
+                elif s_id == -2000:
+                    r0, fk0 = _ref_for(f_id, 0)
+                    if r0 is None:
+                        fail_k = fk0 or "unsupported"
+                    elif by_eid.get(r0["eid"], {}).get("kind") == "line":
+                        cand_d = {
+                            "type": "length",
+                            "value": _clean_zero(val_m),
+                            "unit": "m",
+                            "driving": driving,
+                            "refs": [r0],
+                        }
+                else:
+                    r0, fk0 = _ref_for(f_id, f_pos)
+                    r1, fk1 = _ref_for(s_id, s_pos)
+                    if r0 is None or r1 is None:
+                        fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                    else:
+                        cand_d = {
+                            "type": "distance",
+                            "value": _clean_zero(val_m),
+                            "unit": "m",
+                            "driving": driving,
+                            "refs": [r0, r1],
+                        }
+            elif ctype in ("DistanceX", "DistanceY"):
+                val_m = abs(cval) * 1e-3
+                if val_m <= 1e-9:
+                    fail_k = "unsupported"
+                elif s_id == -2000:
+                    if f_pos == 0:
+                        r_base, fk0 = _ref_for(f_id, 0)
+                        if r_base is None:
+                            fail_k = fk0 or "unsupported"
+                        elif by_eid.get(r_base["eid"], {}).get("kind") == "line":
+                            cand_d = {
+                                "type": "horizontal_distance" if ctype == "DistanceX" else "vertical_distance",
+                                "value": _clean_zero(val_m),
+                                "unit": "m",
+                                "driving": driving,
+                                "refs": [
+                                    {"eid": r_base["eid"], "point": "start"},
+                                    {"eid": r_base["eid"], "point": "end"},
+                                ],
+                            }
+                    else:
+                        r0, fk0 = _ref_for(f_id, f_pos)
+                        if r0 is None:
+                            fail_k = fk0 or "unsupported"
+                        else:
+                            cand_d = {
+                                "type": "horizontal_distance" if ctype == "DistanceX" else "vertical_distance",
+                                "value": _clean_zero(val_m),
+                                "unit": "m",
+                                "driving": driving,
+                                "refs": [{"eid": "@origin", "point": "center"}, r0],
+                            }
+                else:
+                    r0, fk0 = _ref_for(f_id, f_pos)
+                    r1, fk1 = _ref_for(s_id, s_pos)
+                    if r0 is None or r1 is None:
+                        fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                    else:
+                        cand_d = {
+                            "type": "horizontal_distance" if ctype == "DistanceX" else "vertical_distance",
+                            "value": _clean_zero(val_m),
+                            "unit": "m",
+                            "driving": driving,
+                            "refs": [r0, r1],
+                        }
+            elif ctype == "Angle":
+                val_rad = abs(cval)
+                if val_rad > 1e-6 and s_id != -2000:
+                    r0, fk0 = _ref_for(f_id, 0)
+                    r1, fk1 = _ref_for(s_id, 0)
+                    if r0 is None or r1 is None:
+                        fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                    elif (
+                        by_eid.get(r0["eid"], {}).get("kind") == "line"
+                        and by_eid.get(r1["eid"], {}).get("kind") == "line"
+                    ):
+                        cand_d = {
+                            "type": "angle",
+                            "value": _clean_zero(val_rad),
+                            "unit": "rad",
+                            "driving": driving,
+                            "refs": [r0, r1],
+                        }
+            if cand_d is None:
+                drop_ext += 1
+                if fail_k == "unsupported":
+                    drop_unsup += 1
+                continue
+            if cname:
+                short = cname.split("__", 1)[1] if "__" in cname else cname
+                cand_d["name"] = short
+            if not _intent_dim_ok(cand_d, by_eid):
+                drop_dd += 1
+                continue
+            out_dims.append(cand_d)
+        else:
+            src_c += 1
+            cand_c: dict[str, Any] | None = None
+            fail_k = "unsupported"
+            if ctype == "Coincident":
+                r0, fk0 = _ref_for(f_id, f_pos)
+                r1, fk1 = _ref_for(s_id, s_pos)
+                if r0 is None or r1 is None:
+                    fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                else:
+                    k0 = by_eid.get(r0["eid"], {}).get("kind")
+                    k1 = by_eid.get(r1["eid"], {}).get("kind")
+                    is_conc = (
+                        r0.get("point") == "center"
+                        and r1.get("point") == "center"
+                        and k0 in ("circle", "arc", "arc_3point")
+                        and k1 in ("circle", "arc", "arc_3point")
+                    )
+                    cand_c = {"type": "concentric" if is_conc else "coincident", "refs": [r0, r1]}
+            elif ctype in ("Horizontal", "Vertical"):
+                ir_t = "horizontal" if ctype == "Horizontal" else "vertical"
+                if s_id == -2000:
+                    r0, fk0 = _ref_for(f_id, 0)
+                    if r0 is None:
+                        fail_k = fk0 or "unsupported"
+                    elif by_eid.get(r0["eid"], {}).get("kind") == "line":
+                        cand_c = {"type": ir_t, "refs": [r0]}
+                else:
+                    r0, fk0 = _ref_for(f_id, f_pos)
+                    r1, fk1 = _ref_for(s_id, s_pos)
+                    if r0 is None or r1 is None:
+                        fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                    else:
+                        cand_c = {"type": ir_t, "refs": [r0, r1]}
+            elif ctype in ("Parallel", "Perpendicular"):
+                r0, fk0 = _ref_for(f_id, 0)
+                r1, fk1 = _ref_for(s_id, 0)
+                if r0 is None or r1 is None:
+                    fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                elif (
+                    by_eid.get(r0["eid"], {}).get("kind") == "line"
+                    and by_eid.get(r1["eid"], {}).get("kind") == "line"
+                ):
+                    cand_c = {"type": "parallel" if ctype == "Parallel" else "perpendicular", "refs": [r0, r1]}
+            elif ctype == "Tangent":
+                r0, fk0 = _ref_for(f_id, f_pos if f_pos in (1, 2) else 0)
+                r1, fk1 = _ref_for(s_id, s_pos if s_pos in (1, 2) else 0)
+                if r0 is None or r1 is None:
+                    fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                else:
+                    cand_c = {"type": "tangent", "refs": [r0, r1]}
+            elif ctype == "Equal":
+                r0, fk0 = _ref_for(f_id, 0)
+                r1, fk1 = _ref_for(s_id, 0)
+                if r0 is None or r1 is None:
+                    fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                else:
+                    k0 = by_eid.get(r0["eid"], {}).get("kind")
+                    k1 = by_eid.get(r1["eid"], {}).get("kind")
+                    if k0 == "line" and k1 == "line":
+                        et = "equal_length"
+                    elif k0 in ("circle", "arc", "arc_3point") and k1 in ("circle", "arc", "arc_3point"):
+                        et = "equal_radius"
+                    else:
+                        et = "equal"
+                    cand_c = {"type": et, "refs": [r0, r1]}
+            elif ctype == "PointOnObject":
+                r0, fk0 = _ref_for(f_id, f_pos)
+                r1, fk1 = _ref_for(s_id, 0)
+                if r0 is None or r1 is None:
+                    fail_k = "external" if "external" in (fk0, fk1) else "unsupported"
+                else:
+                    cand_c = {"type": "point_on", "refs": [r0, r1]}
+            elif ctype == "Symmetric":
+                if t_id != -2000 and t_pos == 0:
+                    r0, fk0 = _ref_for(f_id, f_pos)
+                    r1, fk1 = _ref_for(s_id, s_pos)
+                    r2, fk2 = _ref_for(t_id, 0)
+                    if r0 is None or r1 is None or r2 is None:
+                        fail_k = "external" if "external" in (fk0, fk1, fk2) else "unsupported"
+                    elif by_eid.get(r2["eid"], {}).get("kind") == "line":
+                        cand_c = {"type": "symmetric", "refs": [r0, r1, r2]}
+            elif ctype == "Block":
+                # Red Line #2: only emit fix when FreeCAD sketch genuinely has a Block constraint
+                r0, fk0 = _ref_for(f_id, 0)
+                if r0 is None:
+                    fail_k = fk0 or "unsupported"
+                else:
+                    cand_c = {"type": "fix", "refs": [r0]}
+
+            if cand_c is None:
+                drop_ext += 1
+                if fail_k == "unsupported":
+                    drop_unsup += 1
+                continue
+            if not _intent_constraint_ok(cand_c, by_eid):
+                drop_dc += 1
+                continue
+            out_constraints.append(cand_c)
+
+    intent_summary = {
+        "source_is_fully_defined": bool(getattr(sk, "FullyConstrained", False)),
+        "source_constraint_count": src_c,
+        "source_dimension_count": src_d,
+        "exported_constraint_count": len(out_constraints),
+        "exported_dimension_count": len(out_dims),
+        "dropped_external_relations": drop_ext,
+        "dropped_unsupported_anchors": drop_unsup,
+        "dropped_drift_constraints": drop_dc,
+        "dropped_drift_dimensions": drop_dd,
+    }
+    return {
+        "profile": prims,
+        "constraints": out_constraints,
+        "dimensions": out_dims,
+        "intent_summary": intent_summary,
+        "has_source_intent": (src_c > 0 or src_d > 0),
+    }
+
+
+def _extract_sketch_profile_si(sk: Any) -> list[dict[str, Any]]:
+    return [p for p in _extract_sketch_with_intent(sk)["profile"] if not p.get("construction")]
 
 
 def _planar_placement_from_shape(shape: Part.Shape, fallback_pl: App.Placement) -> App.Placement | None:
@@ -3941,16 +5325,41 @@ def _extract_2d_profile_and_frame(obj: Any) -> tuple[dict[str, Any], list[dict[s
 def _build_profile_sketch_node(
     src_obj: Any, used_ids: set[str], prefix: str = "sk"
 ) -> tuple[dict[str, Any] | None, str | None]:
+    if src_obj is not None and getattr(src_obj, "TypeId", "") == "Sketcher::SketchObject":
+        pl = _obj_global_placement(src_obj)
+        extracted_i = _extract_sketch_with_intent(src_obj)
+        prims = extracted_i["profile"]
+        if not prims or all(p.get("construction") for p in prims):
+            return None, None
+        sid = _sanitize_ir_id(getattr(src_obj, "Name", prefix), used_ids, prefix=prefix)
+        node: dict[str, Any] = {
+            "id": sid,
+            "type": "sketch",
+            "ref": {"datum": "front", "offset": 0.0},
+            "frame": _frame_from_placement(pl),
+            "sketch_mode": "hybrid" if (extracted_i["constraints"] or extracted_i["dimensions"]) else "profile_only",
+            "profile": prims,
+        }
+        if extracted_i["constraints"]:
+            node["constraints"] = extracted_i["constraints"]
+        if extracted_i["dimensions"]:
+            node["dimensions"] = extracted_i["dimensions"]
+        if extracted_i["has_source_intent"]:
+            node["intent_summary"] = extracted_i["intent_summary"]
+        return node, sid
     extracted = _extract_2d_profile_and_frame(src_obj)
     if extracted is None:
         return None, None
     frame, prims = extracted
+    for i, p in enumerate(prims, 1):
+        p.setdefault("eid", f"e{i}")
     sid = _sanitize_ir_id(getattr(src_obj, "Name", prefix), used_ids, prefix=prefix)
     node = {
         "id": sid,
         "type": "sketch",
         "ref": {"datum": "front", "offset": 0.0},
         "frame": frame,
+        "sketch_mode": "profile_only",
         "profile": prims,
     }
     return node, sid
@@ -5595,11 +7004,16 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         roots = all_candidates
     # Skip standalone dead B-Rep if parametric roots exist in a mixed document
     has_non_dead_root = any(not _is_dead_brep_obj(r) for r in roots)
+    skipped_dead_roots: list[str] = []
+    exported_roots: list[str] = []
     for r in roots:
         if has_non_dead_root and _is_dead_brep_obj(r):
             warnings.append(f"skipped_dead_brep_root:{r.Name}")
+            skipped_dead_roots.append(r.Name)
             continue
-        _export_part_obj(r, is_root=(len(roots) == 1))
+        rid = _export_part_obj(r, is_root=(len(roots) == 1))
+        if rid is not None:
+            exported_roots.append(r.Name)
 
     if unsupported:
         return {
@@ -5632,11 +7046,17 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         "document_type": "part",
         "nodes": nodes,
     })
+    source_summary = {
+        "source_roots": [r.Name for r in roots],
+        "exported_roots": exported_roots,
+        "accounted_gap_roots": skipped_dead_roots,
+    }
     return {
         "ok": True,
         "parametric_mode": "generic_native",
         "ir": ir_graph,
         "exported_objects": exported_objects,
+        "source_summary": source_summary,
         "warnings": warnings,
     }
 
@@ -5811,6 +7231,7 @@ def _run_export_ir(job: dict[str, Any]) -> None:
                 "parametric_mode": generic["parametric_mode"],
                 "ir": generic["ir"],
                 "exported_objects": generic.get("exported_objects", []),
+                "source_summary": generic.get("source_summary"),
                 "warnings": generic.get("warnings", []),
                 "freecad_version": ".".join(App.Version()[:3]),
                 "occt_version": Part.OCC_VERSION,
@@ -5856,6 +7277,7 @@ def run_job(job_path: str) -> None:
     out_fcstd = str(job["out_fcstd"])
     out_result = Path(job["out_result"])
     pkg_root = Path(job["package_root"]) if job.get("package_root") else Path.cwd()
+    apply_sketch_intent = bool(job.get("apply_sketch_intent", True))
     Path(out_fcstd).parent.mkdir(parents=True, exist_ok=True)
     out_result.parent.mkdir(parents=True, exist_ok=True)
 
@@ -5869,6 +7291,7 @@ def run_job(job_path: str) -> None:
         metadata_notes: list[dict[str, Any]] = []
         object_names: list[str] = []
         parametric_mode = "brep"
+        design_intent_metrics: dict[str, Any] | None = None
         if is_asm:
             asm_built = _try_build_parametric_assembly(doc, graph, pkg_root)
             if asm_built is not None:
@@ -5882,46 +7305,62 @@ def run_job(job_path: str) -> None:
                     obj.Shape = shape
                     object_names.append(obj.Name)
         else:
-            built = _try_build_parametric_partdesign(doc, graph)
-            if built is None:
-                built = _try_build_parametric_mounting_plate(doc, graph)
-            if built is None:
-                built = _try_build_parametric_bent_pipe(doc, graph)
-            if built is None:
-                built = _try_build_parametric_assoc_sweep(doc, graph)
-            if built is None:
-                built = _try_build_parametric_revolved_shaft(doc, graph)
-            if built is None:
-                built = _try_build_parametric_bolt_circle_flange(doc, graph)
-            if built is None:
-                built = _try_build_parametric_hole_plate_fillet(doc, graph)
-            if built is None:
-                built = _try_build_parametric_shelled_rib_bracket(doc, graph)
-            if built is None:
-                built = _try_build_parametric_diag_rib_bracket(doc, graph)
-            if built is None:
-                built = _try_build_parametric_drafted_housing(doc, graph)
-            if built is None:
-                built = _try_build_parametric_slotted_mount(doc, graph)
-            if built is None:
-                built = _try_build_parametric_planar_sheet(doc, graph)
-            if built is None:
-                built = _try_build_parametric_surface_extrude(doc, graph)
-            if built is None:
-                built = _try_build_parametric_surface_offset(doc, graph)
-            if built is not None:
-                res_name, metadata_notes = built
+            intent_built = _try_build_parametric_sketch_intent_part(
+                doc, graph, apply_sketch_intent=apply_sketch_intent
+            )
+            if intent_built is not None:
+                res_name, metadata_notes, design_intent_metrics = intent_built
                 object_names.append(res_name)
-                parametric_mode = doc.Meta.get("crosscad_parametric_mode", "parametric")
+                parametric_mode = doc.Meta.get("crosscad_parametric_mode", "sketch_intent_partdesign")
             else:
-                shape, metadata_notes = _compile_part_shape(graph)
-                obj = doc.addObject("Part::Feature", "Result")
-                obj.Shape = shape
-                object_names.append(obj.Name)
-                meta = dict(doc.Meta)
-                meta["crosscad_result_object"] = obj.Name
-                meta["crosscad_parametric_mode"] = "brep"
-                doc.Meta = meta
+                built = _try_build_parametric_partdesign(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_mounting_plate(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_bent_pipe(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_assoc_sweep(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_revolved_shaft(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_bolt_circle_flange(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_hole_plate_fillet(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_shelled_rib_bracket(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_diag_rib_bracket(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_drafted_housing(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_slotted_mount(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_planar_sheet(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_surface_extrude(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_surface_offset(doc, graph)
+                if built is not None:
+                    res_name, metadata_notes = built
+                    object_names.append(res_name)
+                    parametric_mode = doc.Meta.get("crosscad_parametric_mode", "parametric")
+                else:
+                    intent_collector: list[dict[str, Any]] = []
+                    shape, metadata_notes = _compile_part_shape(
+                        graph,
+                        doc=doc,
+                        apply_sketch_intent=apply_sketch_intent,
+                        intent_collector=intent_collector,
+                    )
+                    if intent_collector:
+                        design_intent_metrics = _aggregate_intent_metrics(intent_collector)
+                    obj = doc.addObject("Part::Feature", "Result")
+                    obj.Shape = shape
+                    object_names.append(obj.Name)
+                    meta = dict(doc.Meta)
+                    meta["crosscad_result_object"] = obj.Name
+                    meta["crosscad_parametric_mode"] = "brep"
+                    doc.Meta = meta
 
         doc.recompute()
         doc.saveAs(out_fcstd)
@@ -5999,6 +7438,8 @@ def run_job(job_path: str) -> None:
         }
         if open_sheet_metrics is not None:
             payload["open_sheet_metrics"] = open_sheet_metrics
+        if design_intent_metrics is not None:
+            payload["design_intent_metrics"] = design_intent_metrics
         out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         App.closeDocument(reloaded.Name)

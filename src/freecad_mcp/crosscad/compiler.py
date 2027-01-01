@@ -48,6 +48,7 @@ def compile_ir_graph(
     package_root: Path | None = None,
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
+    apply_sketch_intent: bool = True,
 ) -> dict[str, Any]:
     """Compile a CrossCAD-IR graph into ``out_fcstd`` and measure ``final_reload``."""
     check = evaluate(graph, level="L2")
@@ -74,6 +75,7 @@ def compile_ir_graph(
             "out_fcstd": str(out_fcstd),
             "out_result": str(res_path),
             "package_root": str(Path(package_root).resolve()) if package_root else str(Path.cwd()),
+            "apply_sketch_intent": bool(apply_sketch_intent),
         }
         job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         snippet = (
@@ -107,6 +109,7 @@ def compile_ir_file(
     package_root: Path | None = None,
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
+    apply_sketch_intent: bool = True,
 ) -> dict[str, Any]:
     """Load an IR JSON file and compile it to ``out_fcstd`` with ``final_reload``."""
     ir_path = Path(ir_path).resolve()
@@ -118,6 +121,7 @@ def compile_ir_file(
         package_root=root,
         freecadcmd=freecadcmd,
         timeout=timeout,
+        apply_sketch_intent=apply_sketch_intent,
     )
 
 
@@ -129,6 +133,7 @@ def replay_handoff_package(
     timeout: float = 120.0,
     tier: str = "core_strict",
     approximated: bool = False,
+    apply_sketch_intent: bool = True,
 ) -> dict[str, Any]:
     """Replay a CrossCAD-IR handoff package and compare against its ``baseline.json``."""
     pkg = Path(package_dir).resolve()
@@ -145,6 +150,7 @@ def replay_handoff_package(
         package_root=pkg,
         freecadcmd=freecadcmd,
         timeout=timeout,
+        apply_sketch_intent=apply_sketch_intent,
     )
     if not compiled.get("ok"):
         return {
