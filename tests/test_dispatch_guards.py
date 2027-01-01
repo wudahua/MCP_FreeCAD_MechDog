@@ -1,7 +1,5 @@
 """Tick guards may delay GUI tasks, but must not wedge dispatch or hide why."""
 
-import time
-
 from test_gui_dispatch import FakeApplication, ThreadedWaker, load_gui_dispatch
 
 
@@ -81,7 +79,10 @@ def test_queue_timeout_ignores_a_guard_that_only_held_an_earlier_call() -> None:
         gui_dispatch.QtWidgets.QApplication = PopupOpen
         gui_dispatch._rpc_request_queue.put(lambda: None)
         gui_dispatch.process_gui_tasks()
-        time.sleep(0.01)  # the popup was seen strictly before the next call
+        assert gui_dispatch._last_defer is not None
+        reason, seen_at = gui_dispatch._last_defer
+        # Move the recorded guard strictly before the next call deterministically.
+        gui_dispatch._last_defer = (reason, seen_at - 1.0)
 
         # No tick runs for this call (no waker), so nothing is known about
         # why it did not start; the earlier popup must not be blamed.

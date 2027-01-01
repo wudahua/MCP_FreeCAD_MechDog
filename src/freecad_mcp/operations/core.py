@@ -457,9 +457,16 @@ def get_current_selection_anchor_operation(
 def get_rpc_status_operation(freecad: FreeCADConnection) -> ToolResponse:
     """Get bridge health through the GUI-independent RPC status method."""
     try:
+        from ..version import __version__, addon_package_version_mismatch
+
         status = freecad.get_rpc_status()
         if isinstance(status, dict):
             status["version_check"] = addon_version_warning(status) or "ok"
+            status["server_version"] = __version__
+            pkg_notice = addon_package_version_mismatch(status)
+            status["addon_version_match"] = pkg_notice is None
+            if pkg_notice is not None:
+                status["package_version_notice"] = pkg_notice
         return json_response(status)
     except Exception as e:
         if is_missing_method_fault(e):

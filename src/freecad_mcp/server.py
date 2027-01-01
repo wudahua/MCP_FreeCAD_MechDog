@@ -126,6 +126,8 @@ mcp = FastMCP(
     instructions="FreeCAD integration through the Model Context Protocol",
     lifespan=server_lifespan,
 )
+if hasattr(mcp, "_mcp_server") and hasattr(mcp._mcp_server, "version"):
+    mcp._mcp_server.version = __version__
 
 
 # RunVar gives each event loop its own limiters (including repeated SDK sessions).
@@ -1632,9 +1634,15 @@ def freecad_measure_body(
     fcstd_path: str,
     body: str | None = None,
     expect: dict[str, Any] | None = None,
+    baseline_path: str | None = None,
+    tier: str = "core_strict",
     timeout: PositiveTimeout = 60.0,
 ) -> ToolResponse:
-    """Measure volume, area, COM, optimal bbox, inertia, topology, and feature tree of a .FCStd body."""
+    """Measure volume, area, COM, optimal bbox, inertia, topology, and feature tree of a .FCStd body.
+
+    When ``baseline_path`` is given, compares SI metrics via ``crosscad_ir.baseline.compare``
+    (auto-flattening nested ``mass_properties`` from Layer 1 baselines).
+    """
     from pathlib import Path
     from .tools import measure_body
 
@@ -1642,6 +1650,8 @@ def freecad_measure_body(
         Path(fcstd_path),
         body=body,
         expect=expect,
+        baseline_path=baseline_path,
+        tier=tier,
         freecadcmd=_detect_server_freecadcmd(),
         timeout=timeout,
     ))
@@ -1687,9 +1697,10 @@ def freecad_assemble_parts(
     parts: list[dict[str, Any]],
     mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
+    transform_13_units: str = "mm",
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Assemble .FCStd parts (translation_mm/rotation_deg/rotation_rows or transform_13), store mates metadata, and check pairwise clashes."""
+    """Assemble .FCStd parts using absolute placements (translation_mm/rotation_deg/rotation_rows or transform_13 in mm or m via transform_13_units). Mates are stored as metadata only (not solved)."""
     from pathlib import Path
     from .tools import assemble_parts
 
@@ -1698,6 +1709,7 @@ def freecad_assemble_parts(
         parts,
         mates=mates,
         clash_tol_mm3=clash_tol_mm3,
+        transform_13_units=transform_13_units,
         freecadcmd=_detect_server_freecadcmd(),
         timeout=timeout,
     ))

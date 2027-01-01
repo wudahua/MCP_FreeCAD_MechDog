@@ -235,6 +235,56 @@ def _plan_node(
         return None, gaps, warnings
 
     if ntype == "sketch":
+        profile = node.get("profile")
+        if isinstance(profile, list):
+            for pidx, prim in enumerate(profile):
+                if not isinstance(prim, dict):
+                    gaps.append({
+                        "code": "UNSUPPORTED_PROFILE_PRIMITIVE",
+                        "path": f"{path}.profile[{pidx}]",
+                        "node_id": nid,
+                        "message": f"Sketch profile primitive at index {pidx} must be an object.",
+                    })
+                    continue
+                kind = str(prim.get("kind") or "").lower()
+                missing: list[str] = []
+                if kind == "line":
+                    missing = [k for k in ("x1", "y1", "x2", "y2") if not isinstance(prim.get(k), (int, float))]
+                elif kind == "circle":
+                    if not all(isinstance(prim.get(k), (int, float)) for k in ("cx", "cy")):
+                        missing.extend([k for k in ("cx", "cy") if not isinstance(prim.get(k), (int, float))])
+                    if not isinstance(prim.get("diameter"), (int, float)) and not isinstance(prim.get("radius"), (int, float)):
+                        missing.append("diameter|radius")
+                elif kind == "rectangle":
+                    has_center = all(isinstance(prim.get(k), (int, float)) for k in ("cx", "cy", "width", "height"))
+                    has_corners = all(isinstance(prim.get(k), (int, float)) for k in ("x1", "y1", "x2", "y2"))
+                    if not (has_center or has_corners):
+                        missing.append("cx,cy,width,height|x1,y1,x2,y2")
+                elif kind == "arc_3point":
+                    missing = [k for k in ("x1", "y1", "xm", "ym", "x2", "y2") if not isinstance(prim.get(k), (int, float))]
+                elif kind == "arc":
+                    has_endpoints = all(isinstance(prim.get(k), (int, float)) for k in ("cx", "cy", "x1", "y1", "x2", "y2"))
+                    has_angles = all(isinstance(prim.get(k), (int, float)) for k in ("cx", "cy", "radius", "start_angle", "end_angle"))
+                    has_3pt = all(isinstance(prim.get(k), (int, float)) for k in ("x1", "y1", "xm", "ym", "x2", "y2"))
+                    if not (has_endpoints or has_angles or has_3pt):
+                        missing.append("cx,cy,x1,y1,x2,y2|cx,cy,radius,start_angle,end_angle|x1,y1,xm,ym,x2,y2")
+                elif kind and kind not in ("centerline", "polyline", "spline", "bspline", "ellipse", "slot"):
+                    gaps.append({
+                        "code": "UNSUPPORTED_PROFILE_PRIMITIVE",
+                        "path": f"{path}.profile[{pidx}]",
+                        "node_id": nid,
+                        "message": f"Unsupported sketch profile primitive kind {kind!r}.",
+                    })
+                    continue
+                if missing:
+                    gaps.append({
+                        "code": "UNSUPPORTED_PROFILE_PRIMITIVE",
+                        "path": f"{path}.profile[{pidx}]",
+                        "node_id": nid,
+                        "message": f"Sketch primitive {kind!r} missing required numeric fields: {', '.join(missing)}.",
+                    })
+        if gaps:
+            return None, gaps, warnings
         return _plan_sketch(node), gaps, warnings
 
     if ntype == "extrude":

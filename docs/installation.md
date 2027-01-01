@@ -13,6 +13,21 @@ Do not install the `freecad-mcp` package into FreeCAD's bundled Python.
 On Windows, you can [install uv and uvx with WinGet](https://docs.astral.sh/uv/getting-started/installation/)
 using `winget install --id=astral-sh.uv -e`.
 
+### Upgrading on Windows
+
+When an MCP client (such as WorkBuddy, Claude Desktop, or Cursor) is already running,
+Windows keeps `.venv\Scripts\freecad-mcp.exe` locked. Running `uv pip install --upgrade`
+or `uv sync` in place can fail with `os error 32 (The process cannot access the file
+because it is being used by another process)`.
+
+1. Quit or disconnect the MCP client (or terminate the idle `freecad-mcp.exe` process)
+   before upgrading the virtual environment.
+2. Alternatively, configure your MCP client to launch the server via Python module mode:
+   `command: "<venv>/Scripts/python.exe"`, `args: ["-m", "freecad_mcp.server"]`, which
+   avoids holding a lock on the generated `freecad-mcp.exe` console wrapper script.
+3. Keep `addon/FreeCADMCP` in sync with the server package version (check
+   `get_rpc_status` → `addon_version_match` and `package_version_notice`).
+
 ## Install the addon
 
 ```bash

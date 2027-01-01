@@ -11,6 +11,11 @@ spec.loader.exec_module(module)
 for case in ("ordinary", "initial_undo_off", "commit_then_untracked", "undo_off_then_on"):
     doc = App.newDocument("RollbackNative")
     try:
+        doc.UndoMode = 0
+        undo_off_supported = (doc.UndoMode == 0)
+        if case in ("initial_undo_off", "undo_off_then_on") and not undo_off_supported:
+            print(f"SKIP_UNDO_MODE_ZERO_CASE:{case}")
+            continue
         doc.UndoMode = 0 if case == "initial_undo_off" else 1
         box = doc.addObject("Part::Box", "Box")
         box.Length = 10

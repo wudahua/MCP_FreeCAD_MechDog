@@ -43,18 +43,21 @@ def test_stdio_handshake_uses_mechdog_server_name() -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
+    from freecad_mcp.version import __version__
+
     command = shutil.which("freecad-mcp", path=sysconfig.get_path("scripts"))
     assert command is not None, "Missing freecad-mcp console script in the test environment"
     params = StdioServerParameters(command=command, args=[], env={"FREECAD_MCP_RESTRICTED": "0"})
 
-    async def handshake() -> tuple[str, set[str]]:
+    async def handshake() -> tuple[dict[str, str], set[str]]:
         with anyio.fail_after(30):
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
                     tools = {tool.name for tool in (await session.list_tools()).tools}
-                    return init.model_dump(by_alias=True)["serverInfo"]["name"], tools
+                    return init.model_dump(by_alias=True)["serverInfo"], tools
 
-    server_name, tools = asyncio.run(handshake())
-    assert server_name == "MCP_FreeCAD_MechDog"
+    server_info, tools = asyncio.run(handshake())
+    assert server_info["name"] == "MCP_FreeCAD_MechDog"
+    assert server_info["version"] == __version__
     assert "freecad_server_info" in tools

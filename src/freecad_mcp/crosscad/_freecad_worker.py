@@ -316,6 +316,42 @@ def _edge_kind(edge: Part.Edge) -> str:
     return curve_type
 
 
+def _save_doc_no_bak(doc: Any, out_fcstd: str) -> None:
+    """Save ``doc`` via a sibling temp file and atomically replace ``out_fcstd`` to avoid ``.FCBak``."""
+    target = Path(out_fcstd)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.stem}.__tmp__{target.suffix}")
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        doc.saveAs(str(tmp_path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        dname = doc.Name
+    except ReferenceError:
+        dname = None
+    try:
+        if dname and dname in App.listDocuments():
+            App.closeDocument(dname)
+    except Exception:
+        pass
+    try:
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.Edge]:
     matched: list[Part.Edge] = []
     for anchor in anchors:
@@ -327,6 +363,8 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
         want_kind = str(anchor.get("kind") or "").lower()
         want_radius = float(anchor["radius"]) * M_TO_MM if isinstance(anchor.get("radius"), (int, float)) else None
         want_dir = anchor.get("dir") if isinstance(anchor.get("dir"), list) and len(anchor["dir"]) == 3 else None
+        raw_len = anchor.get("length")
+        want_len_mm = float(raw_len) * M_TO_MM if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and float(raw_len) > 0.0 else None
 
         best_edge: Part.Edge | None = None
         best_dist = float("inf")
@@ -345,6 +383,9 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
                 ed = edge.Curve.Direction
                 wd = _v_norm((float(want_dir[0]), float(want_dir[1]), float(want_dir[2])))
                 if abs(_v_dot((ed.x, ed.y, ed.z), wd)) < 0.95:
+                    continue
+            if want_len_mm is not None:
+                if abs(float(edge.Length) - want_len_mm) > max(0.05, 2e-3 * want_len_mm):
                     continue
             dist = vtx.distToShape(edge)[0]
             if dist < best_dist:
@@ -1681,10 +1722,20 @@ def _compile_part_shape(
 
         elif ntype == "fillet":
             if active_solid is None:
-                raise ValueError(f"fillet {nid!r} has no active solid")
+                raise ValueError(f"NO_ACTIVE_SOLID: fillet {nid!r} has no active solid")
             edges = _match_edges(active_solid, node.get("edges") or [])
             r_mm = float(node["radius"]) * M_TO_MM
-            active_solid = _solid_clean(active_solid.makeFillet(r_mm, edges))
+            try:
+                cand = _solid_clean(active_solid.makeFillet(r_mm, edges))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"OCCT_FILLET_CRITICAL_RADIUS: fillet {nid!r} (r={r_mm:.4f} mm) failed: {exc}"
+                ) from exc
+            if cand is None or cand.isNull() or not cand.isValid() or not cand.Solids or float(cand.Volume) <= 0.0:
+                raise RuntimeError(
+                    f"OCCT_FILLET_INVALID_SOLID: fillet {nid!r} (r={r_mm:.4f} mm) produced null/invalid/empty solid"
+                )
+            active_solid = cand
             bodies[nid] = active_solid
 
         elif ntype == "chamfer":
@@ -4472,9 +4523,14 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
             out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return
 
-        doc.saveAs(out_fcstd)
+        _save_doc_no_bak(doc, out_fcstd)
     finally:
-        App.closeDocument(doc.Name)
+        try:
+            _dname = doc.Name
+        except ReferenceError:
+            _dname = None
+        if _dname and _dname in App.listDocuments():
+            App.closeDocument(_dname)
 
     # Mandatory cold post_reload verification from saved out_fcstd
     reloaded = App.openDocument(out_fcstd)
@@ -7069,55 +7125,33 @@ def _run_export_ir(job: dict[str, Any]) -> None:
     try:
         mode = doc.Meta.get("crosscad_parametric_mode", "")
         nodes: list[dict[str, Any]] = []
+        source_summary: dict[str, Any] | None = None
         if mode == "partdesign":
-            body = doc.getObject(doc.Meta.get("crosscad_result_object", "Body"))
-            for feat in body.Group:
-                tid = getattr(feat, "TypeId", "")
-                if tid not in ("PartDesign::Pad", "PartDesign::Pocket"):
-                    continue
-                sk = feat.Profile[0] if isinstance(feat.Profile, tuple) else feat.Profile
-                sk_id = sk.Name
-                # Export sketch geometry cleanly in SI meters
-                prims: list[dict[str, Any]] = []
-                w_name = f"{sk_id}__width"
-                h_name = f"{sk_id}__height"
-                d_name = f"{sk_id}__diameter"
-                c_names = {c.Name for c in sk.Constraints if c.Name}
-                if w_name in c_names and h_name in c_names:
-                    w_m = float(sk.getDatum(w_name).Value) * 1e-3
-                    h_m = float(sk.getDatum(h_name).Value) * 1e-3
-                    prims.append({"kind": "rectangle", "cx": 0.0, "cy": 0.0, "width": w_m, "height": h_m})
-                elif d_name in c_names:
-                    d_m = float(sk.getDatum(d_name).Value) * 1e-3
-                    prims.append({"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": d_m})
-                nodes.append({
-                    "id": sk_id,
-                    "type": "sketch",
-                    "ref": {"datum": "front", "offset": 0.0},
-                    "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
-                    "profile": prims,
-                })
-                if tid == "PartDesign::Pad":
-                    nodes.append({
-                        "id": feat.Name,
-                        "type": "extrude",
-                        "sketch": sk_id,
-                        "operation": "boss",
-                        "end": "blind",
-                        "depth": float(feat.Length.Value) * 1e-3,
-                    })
-                else:
-                    end_c = "through_all" if str(feat.Type) == "ThroughAll" else "blind"
-                    enode: dict[str, Any] = {
-                        "id": feat.Name,
-                        "type": "extrude",
-                        "sketch": sk_id,
-                        "operation": "cut",
-                        "end": end_c,
-                    }
-                    if end_c == "blind":
-                        enode["depth"] = float(feat.Length.Value) * 1e-3
-                    nodes.append(enode)
+            # Delegate to the generic exporter so all node IDs are sanitized and full
+            # sketch intent / source_summary diagnostics are emitted consistently.
+            generic = _export_generic_native_doc(doc)
+            if not generic.get("ok"):
+                payload = {
+                    **generic,
+                    "fcstd_path": fcstd_path,
+                    "freecad_version": ".".join(App.Version()[:3]),
+                    "occt_version": Part.OCC_VERSION,
+                }
+                out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return
+            payload = {
+                "ok": True,
+                "fcstd_path": fcstd_path,
+                "parametric_mode": generic["parametric_mode"],
+                "ir": generic["ir"],
+                "exported_objects": generic.get("exported_objects", []),
+                "source_summary": generic.get("source_summary"),
+                "warnings": generic.get("warnings", []),
+                "freecad_version": ".".join(App.Version()[:3]),
+                "occt_version": Part.OCC_VERSION,
+            }
+            out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return
         elif mode == "assoc_sweep":
             sk_path = doc.getObject(doc.Meta["crosscad_path_sketch"])
             sw = doc.getObject(doc.Meta["crosscad_sweep_object"])
@@ -7128,12 +7162,33 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             cut_obj = doc.getObject(doc.Meta["crosscad_result_object"])
             ext_tool = cut_obj.Tool
 
+            used_ids: set[str] = set()
+            sk_path_id = _sanitize_ir_id(sk_path.Name, used_ids, prefix="sk")
+            sk_sec_id = _sanitize_ir_id(sk_sec.Name, used_ids, prefix="sk")
+            sw_id = _sanitize_ir_id(sw.Name, used_ids, prefix="sw")
+            thk_id = _sanitize_ir_id(thk_obj.Name, used_ids, prefix="thk")
+            sk_hole_id = _sanitize_ir_id(sk_hole.Name, used_ids, prefix="sk")
+            cut_id = _sanitize_ir_id(cut_obj.Name, used_ids, prefix="cut")
+            id_map = {
+                sk_path.Name: sk_path_id,
+                sk_sec.Name: sk_sec_id,
+                sw.Name: sw_id,
+                thk_obj.Name: thk_id,
+                sk_hole.Name: sk_hole_id,
+                cut_obj.Name: cut_id,
+            }
+            source_summary = {
+                "parametric_mode": "assoc_sweep",
+                "id_map": id_map,
+                "object_count": len(id_map),
+            }
+
             e_path = sk_path.Shape.Edges[0]
             p1 = e_path.valueAt(e_path.FirstParameter)
             pm = e_path.valueAt(0.5 * (e_path.FirstParameter + e_path.LastParameter))
             p2 = e_path.valueAt(e_path.LastParameter)
             nodes.append({
-                "id": sk_path.Name,
+                "id": sk_path_id,
                 "type": "sketch",
                 "ref": {"datum": "front", "offset": 0.0},
                 "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
@@ -7157,9 +7212,9 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             spm = inv_s.multVec(se.valueAt(0.5 * (se.FirstParameter + se.LastParameter)))
             sp2 = inv_s.multVec(se.valueAt(se.LastParameter))
             nodes.append({
-                "id": sk_sec.Name,
+                "id": sk_sec_id,
                 "type": "sketch",
-                "ref": {"attach": {"kind": "curve_normal", "curve": sk_path.Name, "at": "start"}},
+                "ref": {"attach": {"kind": "curve_normal", "curve": sk_path_id, "at": "start"}},
                 "frame": {
                     "origin": [s_pl.Base.x * 1e-3, s_pl.Base.y * 1e-3, s_pl.Base.z * 1e-3],
                     "xdir": [sx.x, sx.y, sx.z],
@@ -7172,8 +7227,8 @@ def _run_export_ir(job: dict[str, Any]) -> None:
                     "x2": sp2.x * 1e-3, "y2": sp2.y * 1e-3,
                 }],
             })
-            nodes.append({"id": sw.Name, "type": "surface_sweep", "sketch": sk_sec.Name, "path": sk_path.Name})
-            nodes.append({"id": thk_obj.Name, "type": "thicken", "surface": sw.Name, "thickness": abs(float(thk_neg.Value)) * 1e-3, "side": "both"})
+            nodes.append({"id": sw_id, "type": "surface_sweep", "sketch": sk_sec_id, "path": sk_path_id})
+            nodes.append({"id": thk_id, "type": "thicken", "surface": sw_id, "thickness": abs(float(thk_neg.Value)) * 1e-3, "side": "both"})
 
             h_pl = sk_hole.Placement
             hx = h_pl.Rotation.multVec(App.Vector(1, 0, 0))
@@ -7194,9 +7249,9 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             # Determine frame normal sign matching radial outward direction
             cut_reversed = (float(ext_tool.LengthFwd.Value) > 0.0)
             nodes.append({
-                "id": sk_hole.Name,
+                "id": sk_hole_id,
                 "type": "sketch",
-                "ref": {"attach": {"kind": "point_on_curve", "curve": sk_path.Name, "at": param, "normal_offset": n_off_m}},
+                "ref": {"attach": {"kind": "point_on_curve", "curve": sk_path_id, "at": param, "normal_offset": n_off_m}},
                 "frame": {
                     "origin": [h_pl.Base.x * 1e-3, h_pl.Base.y * 1e-3, h_pl.Base.z * 1e-3],
                     "xdir": [hx.x, hx.y, hx.z],
@@ -7206,9 +7261,9 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             })
             depth_m = max(float(ext_tool.LengthFwd.Value), float(ext_tool.LengthRev.Value)) * 1e-3
             nodes.append({
-                "id": cut_obj.Name,
+                "id": cut_id,
                 "type": "extrude",
-                "sketch": sk_hole.Name,
+                "sketch": sk_hole_id,
                 "operation": "cut",
                 "end": "blind",
                 "reversed": cut_reversed,
@@ -7252,6 +7307,7 @@ def _run_export_ir(job: dict[str, Any]) -> None:
             "fcstd_path": fcstd_path,
             "parametric_mode": mode,
             "ir": ir_graph,
+            "source_summary": source_summary,
             "freecad_version": ".".join(App.Version()[:3]),
             "occt_version": Part.OCC_VERSION,
         }
@@ -7363,9 +7419,14 @@ def run_job(job_path: str) -> None:
                     doc.Meta = meta
 
         doc.recompute()
-        doc.saveAs(out_fcstd)
+        _save_doc_no_bak(doc, out_fcstd)
     finally:
-        App.closeDocument(doc.Name)
+        try:
+            _dname = doc.Name
+        except ReferenceError:
+            _dname = None
+        if _dname and _dname in App.listDocuments():
+            App.closeDocument(_dname)
 
     # Mandatory final_reload from saved .FCStd file on disk
     reloaded = App.openDocument(out_fcstd)

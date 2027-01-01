@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -965,6 +966,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
         },
         "topology_note": "OCCT seam edges/vertices on periodic cylinders/spheres may differ from SolidWorks/Creo counts.",
         "face_type_census": face_census,
+        "face_type_census_lower": {k.lower(): v for k, v in face_census.items()},
         "is_valid": bool(shape.isValid()),
         "errored_objects": errored,
         "errored_details": errored_details,
@@ -1012,11 +1014,46 @@ def _rotation_from_spec(spec: dict[str, Any]) -> App.Rotation:
     return App.Rotation(rz, ry, rx)
 
 
-def _placement_from_spec(spec: dict[str, Any]) -> App.Placement:
+def _save_doc_no_bak(doc: Any, out_fcstd: str) -> None:
+    """Save ``doc`` to ``out_fcstd`` via a sibling temp file to prevent ``.FCBak`` leftovers."""
+    target = Path(out_fcstd)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.stem}.__tmp__{target.suffix}")
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        doc.saveAs(str(tmp_path))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        App.closeDocument(doc.Name)
+    except Exception:
+        pass
+    try:
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _placement_from_spec(spec: dict[str, Any], default_t13_units: str = "mm") -> App.Placement:
     t13 = spec.get("transform_13")
     if isinstance(t13, list) and len(t13) == 13:
         r = [float(x) for x in t13[:9]]
-        tx, ty, tz = float(t13[9]), float(t13[10]), float(t13[11])
+        units = str(spec.get("transform_13_units") or default_t13_units).strip().lower()
+        if units not in ("mm", "m"):
+            raise ValueError(f"Unsupported transform_13_units: {units!r} (expected 'mm' or 'm')")
+        pos_scale = 1000.0 if units == "m" else 1.0
+        tx, ty, tz = float(t13[9]) * pos_scale, float(t13[10]) * pos_scale, float(t13[11]) * pos_scale
         scale = float(t13[12])
         if str(spec.get("rotation_order", "row_major")) == "column_major":
             r00, r10, r20, r01, r11, r21, r02, r12, r22 = r
@@ -1063,8 +1100,12 @@ def run_modeling_job(job_path: str) -> None:
         out_fcstd = str(job["out_fcstd"])
         Path(out_fcstd).parent.mkdir(parents=True, exist_ok=True)
         mates = job.get("mates") or []
+        t13_units = str(job.get("transform_13_units") or "mm").strip().lower()
+        if t13_units not in ("mm", "m"):
+            raise ValueError(f"Unsupported transform_13_units: {t13_units!r} (expected 'mm' or 'm')")
         asm_doc = App.newDocument("Assembly")
         placed_names: list[str] = []
+        closed = False
         try:
             for item in job["parts"]:
                 src_doc = App.openDocument(str(item["fcstd_path"]))
@@ -1077,22 +1118,46 @@ def run_modeling_job(job_path: str) -> None:
                     shape = src_obj.Shape.copy()
                 finally:
                     App.closeDocument(src_doc.Name)
-                shape.Placement = _placement_from_spec(item)
+                shape.Placement = _placement_from_spec(item, default_t13_units=t13_units)
                 obj = asm_doc.addObject("Part::Feature", str(item["name"]))
                 obj.Shape = shape
                 placed_names.append(obj.Name)
             meta = dict(asm_doc.Meta)
             meta["crosscad_mates"] = json.dumps(mates, ensure_ascii=False)
             meta["crosscad_components"] = json.dumps(placed_names)
+            meta["crosscad_mates_mode"] = "metadata_only"
             asm_doc.Meta = meta
             asm_doc.recompute()
-            asm_doc.saveAs(out_fcstd)
+            _save_doc_no_bak(asm_doc, out_fcstd)
+            closed = True
         finally:
-            App.closeDocument(asm_doc.Name)
+            if not closed:
+                App.closeDocument(asm_doc.Name)
 
         reloaded = App.openDocument(out_fcstd)
         try:
             objs = [reloaded.getObject(n) for n in placed_names]
+            placements: list[dict[str, Any]] = []
+            for obj in objs:
+                pl = obj.Shape.Placement
+                mat = pl.toMatrix()
+                base = pl.Base
+                placements.append({
+                    "name": obj.Name,
+                    "translation_mm": [float(base.x), float(base.y), float(base.z)],
+                    "rotation_rows": [
+                        [float(mat.A11), float(mat.A12), float(mat.A13)],
+                        [float(mat.A21), float(mat.A22), float(mat.A23)],
+                        [float(mat.A31), float(mat.A32), float(mat.A33)],
+                    ],
+                    "transform_13_mm": [
+                        float(mat.A11), float(mat.A12), float(mat.A13),
+                        float(mat.A21), float(mat.A22), float(mat.A23),
+                        float(mat.A31), float(mat.A32), float(mat.A33),
+                        float(base.x), float(base.y), float(base.z),
+                        1.0,
+                    ],
+                })
             total_vol = sum(float(o.Shape.Volume) for o in objs)
             total_area = sum(float(o.Shape.Area) for o in objs)
             compound = Part.makeCompound([o.Shape for o in objs])
@@ -1118,6 +1183,10 @@ def run_modeling_job(job_path: str) -> None:
                 "fcstd_path": out_fcstd,
                 "part_count": len(objs),
                 "mate_count": len(stored_mates),
+                "mates_mode": "metadata_only",
+                "mates_note": "Mates are stored as document metadata only; FreeCAD assembly solver constraints are not solved. Pass absolute placements (transform_13 in mm or m via transform_13_units).",
+                "transform_13_units": t13_units,
+                "placements": placements,
                 "total_volume_mm3": total_vol,
                 "total_area_mm2": total_area,
                 "center_of_mass_mm": com_mm,
@@ -1129,6 +1198,7 @@ def run_modeling_job(job_path: str) -> None:
                     "dz": float(bb.ZLength),
                 },
                 "face_type_census": census,
+                "face_type_census_lower": {k.lower(): v for k, v in census.items()},
                 "clashes": clashes,
                 "clash_free": len(clashes) == 0,
                 "freecad_version": ".".join(App.Version()[:3]),
@@ -1149,6 +1219,7 @@ def run_modeling_job(job_path: str) -> None:
         doc = App.newDocument("ParametricPart")
 
     step_results: list[dict[str, Any]] = []
+    closed = False
     try:
         for step in job["steps"]:
             step_results.append(apply_step(doc, step))
@@ -1184,9 +1255,11 @@ def run_modeling_job(job_path: str) -> None:
                 payload["fillet_diagnostics"] = fillet_diags
             out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return
-        doc.saveAs(out_fcstd)
+        _save_doc_no_bak(doc, out_fcstd)
+        closed = True
     finally:
-        App.closeDocument(doc.Name)
+        if not closed:
+            App.closeDocument(doc.Name)
 
     # Mandatory final_reload verification from saved .FCStd
     reloaded = App.openDocument(out_fcstd)

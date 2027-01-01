@@ -63,3 +63,19 @@ def addon_version_warning(status: dict[str, Any] | None) -> str | None:
     addon = f"FreeCAD addon {status.get('addon_version', 'unknown')} (protocol {addon_protocol})"
     fix = _UPDATE_ADDON if addon_protocol < PROTOCOL_VERSION else _UPDATE_SERVER
     return f"{addon} does not match {server}. {fix}"
+
+
+def addon_package_version_mismatch(status: dict[str, Any] | None) -> str | None:
+    """Return an informational notice when package versions differ on the same protocol."""
+    if not isinstance(status, dict):
+        return None
+    addon_ver = str(status.get("addon_version") or "").strip()
+    if not addon_ver or addon_ver == "unknown" or __version__ == "unknown":
+        return None
+    if addon_ver == __version__:
+        return None
+    return (
+        f"FreeCAD addon package version ({addon_ver}) differs from MCP server "
+        f"package version ({__version__}). Copy addon/FreeCADMCP into FreeCAD's Mod "
+        "directory and restart FreeCAD to keep both sides aligned."
+    )

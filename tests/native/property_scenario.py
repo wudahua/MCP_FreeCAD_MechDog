@@ -31,7 +31,10 @@ try:
     assert group.Group == [box]
     doc.recompute()
 
-    for undo_mode in (0, 1):
+    doc.UndoMode = 0
+    undo_off_supported = (doc.UndoMode == 0)
+    undo_modes = (0, 1) if undo_off_supported else (1,)
+    for undo_mode in undo_modes:
         doc.UndoMode = undo_mode
         before = box.Length.Value
         reply = edit_object_gui(doc.Name, Object(box.Name, properties={"Length": 42, "Width": "invalid"}))
@@ -45,7 +48,7 @@ try:
     analysis = ObjectsFem.makeAnalysis(doc, "Analysis")
     original_factory = object_factory._create_by_type
     try:
-        for undo_mode in (0, 1):
+        for undo_mode in undo_modes:
             doc.UndoMode = undo_mode
             box.Length = 10
             doc.recompute()

@@ -20,6 +20,29 @@ from .baseline import compare_against_baseline
 _WORKER_PATH = Path(__file__).resolve().with_name("_freecad_worker.py")
 
 
+_KNOWN_WORKER_ERROR_CODES: tuple[str, ...] = (
+    "OCCT_FILLET_CRITICAL_RADIUS",
+    "OCCT_FILLET_INVALID_SOLID",
+    "EDGE_ANCHOR_NOT_FOUND",
+    "NO_ACTIVE_SOLID",
+    "UNSUPPORTED_SKETCH_PRIMITIVE",
+)
+
+
+def _extract_worker_error_code(error_text: str, output_text: str) -> str:
+    combined = f"{error_text}\n{output_text}"
+    for code in _KNOWN_WORKER_ERROR_CODES:
+        if code in combined:
+            return code
+    if "Edge anchor failed to match" in combined:
+        return "EDGE_ANCHOR_NOT_FOUND"
+    if "has no active solid" in combined or "produced no solid geometry" in combined:
+        return "NO_ACTIVE_SOLID"
+    if "Unsupported sketch profile primitive" in combined:
+        return "UNSUPPORTED_SKETCH_PRIMITIVE"
+    return "WORKER_EXECUTION_FAILED"
+
+
 def _resolve_freecadcmd(explicit: list[str] | None = None) -> list[str]:
     if explicit:
         return list(explicit)
@@ -85,14 +108,17 @@ def compile_ir_graph(
         )
         run = run_headless(snippet, timeout, cmd)
         if not run.get("success") or not res_path.is_file():
+            err_msg = run.get("error") or "worker did not produce result JSON"
+            out_txt = run.get("output", "")
             err_payload: dict[str, Any] = {
                 "ok": False,
                 "native_called": True,
-                "error": run.get("error") or "worker did not produce result JSON",
-                "output": run.get("output", ""),
+                "error_code": _extract_worker_error_code(str(err_msg), str(out_txt)),
+                "error": err_msg,
+                "output": out_txt,
                 "returncode": run.get("returncode"),
             }
-            crash = classify_kernel_crash(run.get("returncode"), run.get("output", ""))
+            crash = classify_kernel_crash(run.get("returncode"), out_txt)
             if crash is not None:
                 err_payload.update(crash)
             return err_payload

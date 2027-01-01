@@ -156,6 +156,12 @@ with TemporaryDirectory() as directory, patch.object(App, "getUserAppDataDir", r
     root = Path(directory)
     check_saves(root)
     check_markers(root)
-    for mode in (0, 1):
+    probe = App.newDocument("UndoProbe")
+    try:
+        probe.UndoMode = 0
+        undo_off_supported = (probe.UndoMode == 0)
+    finally:
+        App.closeDocument(probe.Name)
+    for mode in ((0, 1) if undo_off_supported else (1,)):
         check_rollback(root, mode)
 print("SPATIAL_COMMENTS_OK")

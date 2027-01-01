@@ -444,17 +444,50 @@ def measure_body(
     *,
     body: str | None = None,
     expect: dict[str, Any] | None = None,
+    baseline_path: str | Path | None = None,
+    tier: str = "core_strict",
     freecadcmd: list[str] | None = None,
     timeout: float = 60.0,
 ) -> dict[str, Any]:
     src = Path(fcstd_path).resolve()
     if not src.is_file():
         return {"ok": False, "native_called": False, "error": f"File not found: {src}"}
-    return _run_worker(
+    res = _run_worker(
         {"action": "measure", "fcstd_path": str(src), "body": body, "expect": expect},
         freecadcmd=freecadcmd,
         timeout=timeout,
     )
+    if baseline_path and isinstance(res, dict) and isinstance(res.get("metrics"), dict):
+        from ..crosscad.baseline import compare_against_baseline
+
+        bp = Path(baseline_path).resolve()
+        if not bp.is_file():
+            res["baseline_comparison"] = {"verdict": "UNKNOWN", "error": f"baseline_path not found: {bp}"}
+        else:
+            raw = json.loads(bp.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict) and isinstance(raw.get("mass_properties"), dict):
+                expected = {**raw["mass_properties"], **{k: v for k, v in raw.items() if k != "mass_properties"}}
+            else:
+                expected = raw
+            m = res["metrics"]
+            actual_si: dict[str, Any] = {
+                "units": "meters",
+                "density_kg_m3": 1000.0,
+                "volume_m3": float(m["volume_mm3"]) * 1e-9,
+                "surface_area_m2": float(m["area_mm2"]) * 1e-6,
+            }
+            if isinstance(m.get("center_of_mass_mm"), list) and len(m["center_of_mass_mm"]) == 3:
+                actual_si["center_of_mass_m"] = [float(c) * 1e-3 for c in m["center_of_mass_mm"]]
+            bb = m.get("tight_bbox_mm")
+            if isinstance(bb, dict) and "min" in bb and "max" in bb:
+                actual_si["tight_bbox_m"] = {
+                    "min": [float(c) * 1e-3 for c in bb["min"]],
+                    "max": [float(c) * 1e-3 for c in bb["max"]],
+                }
+            if isinstance(m.get("inertia_com_kg_m2"), dict):
+                actual_si["inertia_com_kg_m2"] = m["inertia_com_kg_m2"]
+            res["baseline_comparison"] = compare_against_baseline(expected, actual_si, tier=tier)
+    return res
 
 
 def assemble_parts(
@@ -463,11 +496,24 @@ def assemble_parts(
     *,
     mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
+    transform_13_units: str = "mm",
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
+    """Assemble .FCStd parts using absolute placements and store mates as metadata only.
+
+    ``transform_13_units`` controls translation units (``"mm"`` default, or ``"m"``) for
+    ``transform_13[9:12]`` unless overridden per-part via ``part["transform_13_units"]``.
+    """
     if not parts:
         return {"ok": False, "native_called": False, "error": "parts must be non-empty"}
+    units = str(transform_13_units).strip().lower()
+    if units not in ("mm", "m"):
+        return {
+            "ok": False,
+            "native_called": False,
+            "error": f"transform_13_units must be 'mm' or 'm', got {transform_13_units!r}",
+        }
     return _run_worker(
         {
             "action": "assemble",
@@ -475,6 +521,7 @@ def assemble_parts(
             "parts": parts,
             "mates": mates or [],
             "clash_tol_mm3": clash_tol_mm3,
+            "transform_13_units": units,
         },
         freecadcmd=freecadcmd,
         timeout=timeout,
