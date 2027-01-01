@@ -1,4 +1,5 @@
 import functools
+import inspect
 import logging
 import xmlrpc.client
 from contextlib import asynccontextmanager
@@ -121,13 +122,17 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
         logger.info("FreeCADMCP server shut down")
 
 
-mcp = FastMCP(
-    "MCP_FreeCAD_MechDog",
-    instructions="FreeCAD integration through the Model Context Protocol",
-    lifespan=server_lifespan,
-)
-if hasattr(mcp, "_mcp_server") and hasattr(mcp._mcp_server, "version"):
-    mcp._mcp_server.version = __version__
+_mcp_kwargs: dict[str, Any] = {
+    "instructions": "FreeCAD integration through the Model Context Protocol",
+    "lifespan": server_lifespan,
+}
+if "version" in inspect.signature(FastMCP.__init__).parameters:
+    _mcp_kwargs["version"] = __version__
+
+mcp = FastMCP("MCP_FreeCAD_MechDog", **_mcp_kwargs)
+_lowlevel = getattr(mcp, "_mcp_server", None) or getattr(mcp, "_lowlevel_server", None)
+if _lowlevel is not None and hasattr(_lowlevel, "version"):
+    _lowlevel.version = __version__
 
 
 # RunVar gives each event loop its own limiters (including repeated SDK sessions).
