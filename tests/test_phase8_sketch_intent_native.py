@@ -373,3 +373,192 @@ App.closeDocument(doc.Name)
     rt = compile_ir_graph(exp["ir"], tmp_path / "native_intent_plate_rt.FCStd", freecadcmd=COMMAND)
     assert rt["ok"], rt
     assert compare_against_baseline(expected, rt["baseline"])["verdict"] == "PASS_CORE_STRICT"
+
+
+def test_v062_line_distance_vertex_weld_auxiliary_and_l4_edit(tmp_path: Path) -> None:
+    """v0.6.2: point-to-line line_distance, vertex-weld auxiliary_added, and L4 edit closure."""
+    ir = {
+        "schema_version": "crosscad-ir/1.4",
+        "profile_version": "1.4.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "document_type": "part",
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "sketch_mode": "hybrid",
+                "profile": [
+                    {"kind": "line", "x1": 0.0, "y1": 0.0, "x2": 0.04, "y2": 0.0, "eid": "e1"},
+                    {"kind": "line", "x1": 0.04, "y1": 0.0, "x2": 0.04, "y2": 0.02, "eid": "e2"},
+                    {"kind": "line", "x1": 0.04, "y1": 0.02, "x2": 0.0, "y2": 0.02, "eid": "e3"},
+                    {"kind": "line", "x1": 0.0, "y1": 0.02, "x2": 0.0, "y2": 0.0, "eid": "e4"},
+                    {"kind": "circle", "cx": 0.02, "cy": 0.01, "diameter": 0.006, "eid": "e5"},
+                ],
+                "constraints": [
+                    {"type": "horizontal", "refs": [{"eid": "e1", "point": "whole"}]},
+                    {"type": "vertical", "refs": [{"eid": "e2", "point": "whole"}]},
+                    {"type": "horizontal", "refs": [{"eid": "e3", "point": "whole"}]},
+                    {"type": "vertical", "refs": [{"eid": "e4", "point": "whole"}]},
+                    {"type": "fix", "refs": [{"eid": "e1", "point": "start"}]},
+                ],
+                "dimensions": [
+                    {
+                        "type": "length",
+                        "value": 0.04,
+                        "unit": "m",
+                        "refs": [{"eid": "e1", "point": "whole"}],
+                        "driving": True,
+                        "name": "D_len",
+                    },
+                    {
+                        "type": "line_distance",
+                        "value": 0.01,
+                        "unit": "m",
+                        "refs": [{"eid": "e5", "point": "center"}, {"eid": "e1", "point": "whole"}],
+                        "driving": True,
+                        "name": "D_hole_y",
+                    },
+                ],
+                "intent_summary": {
+                    "source_is_fully_defined": False,
+                    "source_constraint_count": 5,
+                    "source_dimension_count": 2,
+                    "exported_constraint_count": 5,
+                    "exported_dimension_count": 2,
+                    "dropped_external_relations": 0,
+                    "dropped_drift_constraints": 0,
+                    "dropped_drift_dimensions": 0,
+                },
+            },
+            {"id": "n2", "type": "extrude", "sketch": "n1", "operation": "boss", "end": "blind", "depth": 0.01},
+        ],
+    }
+    fc_in = tmp_path / "weld_in.FCStd"
+    fc_out = tmp_path / "weld_out.FCStd"
+    rt = compile_ir_graph(ir, fc_in, freecadcmd=COMMAND, apply_sketch_intent=True)
+    assert rt["ok"], rt
+    assert rt["parametric_mode"] == "sketch_intent_partdesign"
+    dim = rt["design_intent_metrics"]
+    assert dim["dimensions_retained"] == 2 and dim["dimensions_rolled_back"] == 0, dim
+    assert dim["auxiliary_added"] >= 3, dim
+    assert dim["constraints_retained"] <= dim["constraints_exported"], dim
+
+    ed = l4_edit_parameter(
+        fc_in, "n1.D_len", 0.05, expected_before_m=0.04, output_fcstd=fc_out, freecadcmd=COMMAND
+    )
+    assert ed["ok"] and ed["saved_reloaded"] is True, ed
+    assert math.isclose(ed["volume_after_m3"] - ed["volume_before_m3"], 0.01 * 0.02 * 0.01, rel_tol=1e-5)
+
+
+def test_v062_mirror_in_sketch_intent_partdesign_and_boundary_fillet(tmp_path: Path) -> None:
+    """v0.6.2: PartDesign::Mirrored in sketch_intent_partdesign and L4 edit regeneration."""
+    ir = {
+        "schema_version": "crosscad-ir/1.4",
+        "profile_version": "1.4.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "document_type": "part",
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "sketch_mode": "hybrid",
+                "profile": [
+                    {"kind": "line", "x1": -0.02, "y1": -0.01, "x2": 0.02, "y2": -0.01, "eid": "e1"},
+                    {"kind": "line", "x1": 0.02, "y1": -0.01, "x2": 0.02, "y2": 0.01, "eid": "e2"},
+                    {"kind": "line", "x1": 0.02, "y1": 0.01, "x2": -0.02, "y2": 0.01, "eid": "e3"},
+                    {"kind": "line", "x1": -0.02, "y1": 0.01, "x2": -0.02, "y2": -0.01, "eid": "e4"},
+                ],
+                "constraints": [
+                    {"type": "coincident", "refs": [{"eid": "e1", "point": "end"}, {"eid": "e2", "point": "start"}]},
+                    {"type": "coincident", "refs": [{"eid": "e2", "point": "end"}, {"eid": "e3", "point": "start"}]},
+                    {"type": "coincident", "refs": [{"eid": "e3", "point": "end"}, {"eid": "e4", "point": "start"}]},
+                    {"type": "coincident", "refs": [{"eid": "e4", "point": "end"}, {"eid": "e1", "point": "start"}]},
+                    {"type": "horizontal", "refs": [{"eid": "e1", "point": "whole"}]},
+                    {"type": "vertical", "refs": [{"eid": "e2", "point": "whole"}]},
+                    {"type": "horizontal", "refs": [{"eid": "e3", "point": "whole"}]},
+                    {"type": "vertical", "refs": [{"eid": "e4", "point": "whole"}]},
+                    {"type": "fix", "refs": [{"eid": "e1", "point": "start"}]},
+                ],
+                "dimensions": [
+                    {
+                        "type": "length",
+                        "value": 0.04,
+                        "unit": "m",
+                        "refs": [{"eid": "e1", "point": "whole"}],
+                        "driving": True,
+                        "name": "D_width",
+                    },
+                    {
+                        "type": "length",
+                        "value": 0.02,
+                        "unit": "m",
+                        "refs": [{"eid": "e2", "point": "whole"}],
+                        "driving": True,
+                        "name": "D_height",
+                    },
+                ],
+            },
+            {"id": "n2", "type": "extrude", "sketch": "n1", "operation": "boss", "end": "mid_plane", "depth": 0.008},
+            {
+                "id": "n3",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.004},
+                "frame": {"origin": [0.0, 0.0, 0.004], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "sketch_mode": "hybrid",
+                "profile": [{"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.006, "eid": "c1"}],
+                "constraints": [{"type": "fix", "refs": [{"eid": "c1", "point": "center"}]}],
+                "dimensions": [
+                    {
+                        "type": "diameter",
+                        "value": 0.006,
+                        "unit": "m",
+                        "refs": [{"eid": "c1", "point": "whole"}],
+                        "driving": True,
+                        "name": "D_pocket",
+                    },
+                ],
+            },
+            {"id": "n4", "type": "extrude", "sketch": "n3", "operation": "cut", "end": "blind", "depth": 0.001, "reversed": True},
+            {"id": "n5", "type": "mirror", "plane": {"datum": "front"}, "features": ["n4"]},
+        ],
+    }
+    fc_in = tmp_path / "mir_in.FCStd"
+    fc_out = tmp_path / "mir_out.FCStd"
+    rt = compile_ir_graph(ir, fc_in, freecadcmd=COMMAND, apply_sketch_intent=True)
+    assert rt["ok"], rt
+    assert rt["parametric_mode"] == "sketch_intent_partdesign"
+    expected_v0 = 0.04 * 0.02 * 0.008 - 2.0 * math.pi * (0.003 ** 2) * 0.001
+    assert math.isclose(rt["baseline"]["volume_m3"], expected_v0, rel_tol=1e-5)
+
+    ed = l4_edit_parameter(
+        fc_in, "n1.D_width", 0.05, expected_before_m=0.04, output_fcstd=fc_out, freecadcmd=COMMAND
+    )
+    assert ed["ok"] and ed["saved_reloaded"] is True, ed
+    expected_v1 = 0.05 * 0.02 * 0.008 - 2.0 * math.pi * (0.003 ** 2) * 0.001
+    assert math.isclose(ed["volume_after_m3"], expected_v1, rel_tol=1e-5)
+
+    # Boundary fillet on a thin flange (micro-backoff tolerated & disclosed if needed)
+    fil_ir = {
+        "schema_version": "crosscad-ir/1.4",
+        "profile_version": "1.4.0",
+        "units": "meters",
+        "extrude_direction_basis": "sketch_frame",
+        "document_type": "part",
+        "nodes": [
+            {"id": "b1", "type": "box", "width": 0.02, "depth": 0.01, "height": 0.004},
+            {
+                "id": "f1",
+                "type": "fillet",
+                "radius": 0.002,
+                "edges": [{"near": [0.01, 0.0, 0.004], "kind": "line", "length": 0.01}],
+            },
+        ],
+    }
+    fil_res = compile_ir_graph(fil_ir, tmp_path / "bfil.FCStd", freecadcmd=COMMAND)
+    assert fil_res["ok"], fil_res

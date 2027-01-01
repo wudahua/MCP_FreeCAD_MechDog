@@ -1375,11 +1375,23 @@ def _build_constrained_sketch_object(
                             [Sketcher.Constraint(fc_t, r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)],
                             rename_to=rename_key,
                         )
-                elif dtype == "line_distance" and len(res) == 2 and res[0][2] == "line" and res[1][2] == "line":
-                    ok_d = _try_apply_atomic(
-                        [Sketcher.Constraint("Distance", res[0][0], 1, res[1][0], raw_val * M_TO_MM)],
-                        rename_to=rename_key,
-                    )
+                elif dtype == "line_distance" and len(res) == 2:
+                    r0, r1 = res[0], res[1]
+                    if r0[2] == "line" and r1[2] == "line":
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r0[0], 1, r1[0], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                    elif r0[1] != 0 and r1[2] == "line":
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
+                    elif r1[1] != 0 and r0[2] == "line":
+                        ok_d = _try_apply_atomic(
+                            [Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)],
+                            rename_to=rename_key,
+                        )
                 elif dtype == "angle" and len(res) == 2 and res[0][2] == "line" and res[1][2] == "line":
                     g1, g2 = res[0][0], res[1][0]
                     for cand in (
@@ -1396,6 +1408,60 @@ def _build_constrained_sketch_object(
                 d_retained += 1
             else:
                 d_rolled_back += 1
+
+    auxiliary_added = 0
+    if apply_intent and (in_constrs or in_dims):
+        # Topological vertex-weld Coincident for adjacent non-construction loop endpoints
+        # that lack explicit shared-vertex constraints in the IR. Counted strictly in
+        # auxiliary_added (never constraints_retained) per Phase 8 Red Line #2.
+        parent: dict[tuple[int, int], tuple[int, int]] = {}
+
+        def _uf_find(x: tuple[int, int]) -> tuple[int, int]:
+            while parent.get(x, x) != x:
+                parent[x] = parent.get(parent[x], parent[x])
+                x = parent[x]
+            return x
+
+        def _uf_union(a: tuple[int, int], b: tuple[int, int]) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        for c in sk.Constraints:
+            if (
+                c.Type in ("Coincident", "Tangent")
+                and c.First >= 0
+                and c.Second >= 0
+                and c.FirstPos in (1, 2)
+                and c.SecondPos in (1, 2)
+            ):
+                _uf_union((int(c.First), int(c.FirstPos)), (int(c.Second), int(c.SecondPos)))
+
+        ep_nodes: list[tuple[int, int, App.Vector]] = []
+        for gid, gkind in geo_records:
+            if gkind not in ("line", "arc"):
+                continue
+            try:
+                if sk.getConstruction(gid):
+                    continue
+                ep_nodes.append((gid, 1, sk.getPoint(gid, 1)))
+                ep_nodes.append((gid, 2, sk.getPoint(gid, 2)))
+            except Exception:
+                continue
+
+        for i in range(len(ep_nodes)):
+            g1, p1, pt1 = ep_nodes[i]
+            for j in range(i + 1, len(ep_nodes)):
+                g2, p2, pt2 = ep_nodes[j]
+                if g1 >= g2:
+                    continue
+                if pt1.distanceToPoint(pt2) > _ROLLBACK_DISP_MM:
+                    continue
+                if _uf_find((g1, p1)) == _uf_find((g2, p2)):
+                    continue
+                if _try_apply_atomic([Sketcher.Constraint("Coincident", g1, p1, g2, p2)]):
+                    _uf_union((g1, p1), (g2, p2))
+                    auxiliary_added += 1
 
     doc.recompute()
     max_disp_m = _clean_zero(_max_disp_mm() * 1e-3)
@@ -1422,7 +1488,7 @@ def _build_constrained_sketch_object(
         "dimensions_rolled_back": d_rolled_back,
         "dropped_external_relations": int(summary.get("dropped_external_relations") or 0),
         "dropped_unsupported_anchors": int(summary.get("dropped_unsupported_anchors") or 0),
-        "auxiliary_added": 0,
+        "auxiliary_added": auxiliary_added,
     }
     return sk, wires, frame, sk_metrics
 
@@ -1725,16 +1791,35 @@ def _compile_part_shape(
                 raise ValueError(f"NO_ACTIVE_SOLID: fillet {nid!r} has no active solid")
             edges = _match_edges(active_solid, node.get("edges") or [])
             r_mm = float(node["radius"]) * M_TO_MM
-            try:
-                cand = _solid_clean(active_solid.makeFillet(r_mm, edges))
-            except Exception as exc:
-                raise RuntimeError(
-                    f"OCCT_FILLET_CRITICAL_RADIUS: fillet {nid!r} (r={r_mm:.4f} mm) failed: {exc}"
-                ) from exc
-            if cand is None or cand.isNull() or not cand.isValid() or not cand.Solids or float(cand.Volume) <= 0.0:
-                raise RuntimeError(
-                    f"OCCT_FILLET_INVALID_SOLID: fillet {nid!r} (r={r_mm:.4f} mm) produced null/invalid/empty solid"
+            cand: Part.Shape | None = None
+            last_exc: Exception | None = None
+            applied_r_mm = r_mm
+            for factor in (1.0, 1.0 - 1e-5, 1.0 - 1e-4):
+                r_try = r_mm * factor
+                try:
+                    trial = _solid_clean(active_solid.makeFillet(r_try, edges))
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                if trial is not None and not trial.isNull() and trial.isValid() and trial.Solids and float(trial.Volume) > 0.0:
+                    cand = trial
+                    applied_r_mm = r_try
+                    break
+                last_exc = RuntimeError(f"invalid/empty solid at r={r_try:.6f} mm")
+            if cand is None:
+                msg = (
+                    f"OCCT_FILLET_CRITICAL_RADIUS: fillet {nid!r} (r={r_mm:.4f} mm) failed: {last_exc}"
+                    if isinstance(last_exc, Exception) and "invalid/empty solid" not in str(last_exc)
+                    else f"OCCT_FILLET_INVALID_SOLID: fillet {nid!r} (r={r_mm:.4f} mm) produced null/invalid/empty solid"
                 )
+                raise RuntimeError(msg) from last_exc
+            if applied_r_mm != r_mm:
+                metadata_notes.append({
+                    "node_id": nid,
+                    "kind": "occt_fillet_critical_radius_backoff",
+                    "requested_r_mm": r_mm,
+                    "applied_r_mm": applied_r_mm,
+                })
             active_solid = cand
             bodies[nid] = active_solid
 
@@ -2275,6 +2360,11 @@ def _collect_assembly_leaves(
     prefix: str,
     leaves: list[tuple[str, Part.Shape]],
     notes: list[dict[str, Any]],
+    *,
+    doc: Any = None,
+    apply_sketch_intent: bool = True,
+    intent_collector: list[dict[str, Any]] | None = None,
+    part_cache: dict[str, tuple[Part.Shape, list[dict[str, Any]]]] | None = None,
 ) -> None:
     for node in graph.get("nodes") or []:
         if not isinstance(node, dict):
@@ -2287,21 +2377,54 @@ def _collect_assembly_leaves(
             label = f"{prefix}{nid}" if not prefix else f"{prefix}__{nid}"
             sub_graph = node.get("subassembly_graph")
             if isinstance(sub_graph, dict):
-                _collect_assembly_leaves(sub_graph, pkg_root, world_mat, label, leaves, notes)
+                _collect_assembly_leaves(
+                    sub_graph,
+                    pkg_root,
+                    world_mat,
+                    label,
+                    leaves,
+                    notes,
+                    doc=doc,
+                    apply_sketch_intent=apply_sketch_intent,
+                    intent_collector=intent_collector,
+                    part_cache=part_cache,
+                )
                 continue
             source = node.get("source") or {}
             rel_path = source.get("path")
             if not rel_path:
                 raise ValueError(f"component {nid!r} missing source.path")
-            child_path = pkg_root / rel_path
+            child_path = (pkg_root / rel_path).resolve()
             child_graph = json.loads(child_path.read_text(encoding="utf-8-sig"))
             if child_graph.get("document_type") == "assembly" or any(
                 isinstance(n, dict) and n.get("type") == "component"
                 for n in child_graph.get("nodes", [])
             ):
-                _collect_assembly_leaves(child_graph, pkg_root, world_mat, label, leaves, notes)
+                _collect_assembly_leaves(
+                    child_graph,
+                    pkg_root,
+                    world_mat,
+                    label,
+                    leaves,
+                    notes,
+                    doc=doc,
+                    apply_sketch_intent=apply_sketch_intent,
+                    intent_collector=intent_collector,
+                    part_cache=part_cache,
+                )
             else:
-                shape, part_notes = _compile_part_shape(child_graph)
+                cache_key = str(child_path)
+                if part_cache is not None and cache_key in part_cache:
+                    shape, part_notes = part_cache[cache_key]
+                else:
+                    shape, part_notes = _compile_part_shape(
+                        child_graph,
+                        doc=doc,
+                        apply_sketch_intent=apply_sketch_intent,
+                        intent_collector=intent_collector,
+                    )
+                    if part_cache is not None:
+                        part_cache[cache_key] = (shape, part_notes)
                 placed = shape.copy().transformGeometry(world_mat) if abs(world_mat.determinant() - 1.0) > 1e-6 else shape.copy()
                 if abs(world_mat.determinant() - 1.0) <= 1e-6:
                     placed.Placement = App.Placement(world_mat)
@@ -3993,7 +4116,7 @@ def _try_build_parametric_sketch_intent_part(
     )
     if not has_intent:
         return None
-    allowed_types = {"sketch", "extrude", "fillet", "chamfer"}
+    allowed_types = {"sketch", "extrude", "fillet", "chamfer", "mirror"}
     if any(n.get("type") not in allowed_types for n in nodes):
         return None
     for n in nodes:
@@ -4009,10 +4132,12 @@ def _try_build_parametric_sketch_intent_part(
     try:
         sk_objs: dict[str, Any] = {}
         sk_nodes_by_id: dict[str, dict[str, Any]] = {}
+        feat_map: dict[str, Any] = {}
         per_sketch: list[dict[str, Any]] = []
         last_feat: Any = None
         basis = str(graph.get("extrude_direction_basis", "sketch_frame"))
         notes: list[dict[str, Any]] = []
+        datum_role_map = {"front": "XY_Plane", "top": "XZ_Plane", "right": "YZ_Plane"}
 
         for node in nodes:
             ntype = str(node.get("type") or "")
@@ -4057,6 +4182,27 @@ def _try_build_parametric_sketch_intent_part(
                     feat.Length = float(node["depth"]) * M_TO_MM
                 doc.recompute()
                 last_feat = feat
+                feat_map[nid] = feat
+            elif ntype == "mirror" and last_feat is not None:
+                plane_spec = node.get("plane") or {}
+                datum_key = str(plane_spec.get("datum") or "front").lower()
+                role = datum_role_map.get(datum_key, "XY_Plane")
+                datum_obj = next(
+                    (o for o in body.Origin.OriginFeatures if getattr(o, "Role", "") == role),
+                    None,
+                )
+                if datum_obj is None:
+                    raise ValueError(f"mirror {nid!r}: origin plane {role!r} not found")
+                orig_ids = [str(fid) for fid in (node.get("features") or [])]
+                originals = [feat_map[fid] for fid in orig_ids if fid in feat_map]
+                if not originals:
+                    originals = [last_feat]
+                feat = body.newObject("PartDesign::Mirrored", nid)
+                feat.Originals = originals
+                feat.MirrorPlane = (datum_obj, [""])
+                doc.recompute()
+                last_feat = feat
+                feat_map[nid] = feat
             elif ntype == "fillet" and last_feat is not None:
                 edges = _match_edges(last_feat.Shape, node.get("edges") or [])
                 edge_names = [
@@ -4066,9 +4212,36 @@ def _try_build_parametric_sketch_intent_part(
                 ]
                 feat = body.newObject("PartDesign::Fillet", nid)
                 feat.Base = (last_feat, edge_names)
-                feat.Radius = float(node["radius"]) * M_TO_MM
-                doc.recompute()
+                r_mm = float(node["radius"]) * M_TO_MM
+                applied_r_mm = r_mm
+                ok_fil = False
+                for factor in (1.0, 1.0 - 1e-5, 1.0 - 1e-4):
+                    r_try = r_mm * factor
+                    feat.Radius = r_try
+                    doc.recompute()
+                    f_state = set(getattr(feat, "State", []) or [])
+                    if (
+                        "Invalid" not in f_state
+                        and "Error" not in f_state
+                        and feat.Shape is not None
+                        and not feat.Shape.isNull()
+                        and feat.Shape.isValid()
+                        and float(feat.Shape.Volume) > 0.0
+                    ):
+                        applied_r_mm = r_try
+                        ok_fil = True
+                        break
+                if not ok_fil:
+                    raise RuntimeError(f"OCCT_FILLET_CRITICAL_RADIUS: sketch_intent fillet {nid!r} (r={r_mm:.4f} mm) failed")
+                if applied_r_mm != r_mm:
+                    notes.append({
+                        "node_id": nid,
+                        "kind": "occt_fillet_critical_radius_backoff",
+                        "requested_r_mm": r_mm,
+                        "applied_r_mm": applied_r_mm,
+                    })
                 last_feat = feat
+                feat_map[nid] = feat
             elif ntype == "chamfer" and last_feat is not None:
                 edges = _match_edges(last_feat.Shape, node.get("edges") or [])
                 edge_names = [
@@ -4081,6 +4254,7 @@ def _try_build_parametric_sketch_intent_part(
                 feat.Size = float(node["distance"]) * M_TO_MM
                 doc.recompute()
                 last_feat = feat
+                feat_map[nid] = feat
 
         if last_feat is None:
             raise ValueError("sketch_intent_partdesign produced no features")
@@ -4454,7 +4628,40 @@ def _run_l4_edit(job: dict[str, Any]) -> None:
         requested_mm = requested_m * M_TO_MM
         obj = doc.getObject(target["object_name"])
         if target["kind"] == "sketch_constraint":
-            obj.setDatum(target["constraint_name"], App.Units.Quantity(f"{requested_mm} mm"))
+            cname = target["constraint_name"]
+            try:
+                obj.setDatum(cname, App.Units.Quantity(f"{requested_mm} mm"))
+            except ValueError as exc:
+                if "Invalid constraint index" not in str(exc):
+                    raise
+                # FreeCAD 26.3 Sketcher::setDatum can throw a misleading index error on
+                # certain tangent+equal+block sketches; replace the named constraint atomically.
+                import Sketcher
+
+                c_idx = next((i for i, c in enumerate(obj.Constraints) if c.Name == cname), None)
+                if c_idx is None:
+                    raise
+                old_c = obj.Constraints[c_idx]
+                if old_c.Second >= -1 and old_c.SecondPos != 0:
+                    new_c = Sketcher.Constraint(
+                        old_c.Type, old_c.First, old_c.FirstPos, old_c.Second, old_c.SecondPos, requested_mm
+                    )
+                elif old_c.Second >= -1:
+                    new_c = Sketcher.Constraint(old_c.Type, old_c.First, old_c.FirstPos, old_c.Second, requested_mm)
+                elif old_c.FirstPos != 0:
+                    new_c = Sketcher.Constraint(old_c.Type, old_c.First, old_c.FirstPos, requested_mm)
+                else:
+                    new_c = Sketcher.Constraint(old_c.Type, old_c.First, requested_mm)
+                new_c.Name = cname
+                obj.delConstraint(c_idx)
+                new_idx = obj.addConstraint(new_c)
+                rc = obj.solve()
+                if rc != 0 or getattr(obj, "ConflictingConstraints", []) or getattr(obj, "MalformedConstraints", []):
+                    obj.delConstraint(new_idx)
+                    restore_idx = obj.addConstraint(old_c)
+                    obj.renameConstraint(restore_idx, cname)
+                    obj.solve()
+                    raise RuntimeError(f"Sketch solver failed after replacing constraint {cname!r} (rc={rc})") from exc
         elif target["kind"] == "feature_length":
             setattr(obj, target["property"], requested_mm)
         elif target["kind"] == "feature_int":
@@ -7355,7 +7562,21 @@ def run_job(job_path: str) -> None:
                 parametric_mode = "assembly"
             else:
                 leaves: list[tuple[str, Part.Shape]] = []
-                _collect_assembly_leaves(graph, pkg_root, App.Matrix(), "", leaves, metadata_notes)
+                asm_intent_collector: list[dict[str, Any]] = []
+                _collect_assembly_leaves(
+                    graph,
+                    pkg_root,
+                    App.Matrix(),
+                    "",
+                    leaves,
+                    metadata_notes,
+                    doc=doc,
+                    apply_sketch_intent=apply_sketch_intent,
+                    intent_collector=asm_intent_collector,
+                    part_cache={},
+                )
+                if asm_intent_collector:
+                    design_intent_metrics = _aggregate_intent_metrics(asm_intent_collector)
                 for label, shape in leaves:
                     obj = doc.addObject("Part::Feature", label)
                     obj.Shape = shape
@@ -7432,6 +7653,7 @@ def run_job(job_path: str) -> None:
     reloaded = App.openDocument(out_fcstd)
     try:
         component_baselines: list[dict[str, Any]] = []
+        component_placements: dict[str, dict[str, Any]] = {}
         local_features: dict[str, Any] | None = None
         open_sheet_metrics: dict[str, Any] | None = None
         is_open_sheet = False
@@ -7439,6 +7661,22 @@ def run_job(job_path: str) -> None:
             obj = reloaded.getObject(name)
             if obj is None or obj.Shape is None or obj.Shape.isNull():
                 raise RuntimeError(f"final_reload missing solid object {name!r}")
+            if is_asm:
+                pl = obj.Shape.Placement
+                mat = pl.toMatrix()
+                base = pl.Base
+                component_placements[name] = {
+                    "origin_m": [
+                        _clean_zero(float(base.x) * 1e-3),
+                        _clean_zero(float(base.y) * 1e-3),
+                        _clean_zero(float(base.z) * 1e-3),
+                    ],
+                    "rotation_rows": [
+                        [float(mat.A11), float(mat.A12), float(mat.A13)],
+                        [float(mat.A21), float(mat.A22), float(mat.A23)],
+                        [float(mat.A31), float(mat.A32), float(mat.A33)],
+                    ],
+                }
             obj_is_open = (not is_asm) and (
                 parametric_mode == "open_surface"
                 or (len(obj.Shape.Solids) == 0 and len(obj.Shape.Faces) > 0)
@@ -7501,6 +7739,8 @@ def run_job(job_path: str) -> None:
             payload["open_sheet_metrics"] = open_sheet_metrics
         if design_intent_metrics is not None:
             payload["design_intent_metrics"] = design_intent_metrics
+        if is_asm and component_placements:
+            payload["component_placements"] = component_placements
         out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         App.closeDocument(reloaded.Name)
