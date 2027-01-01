@@ -2279,43 +2279,89 @@ def _compile_part_shape(
 
         elif ntype == "helix":
             pitch_mm = float(node["pitch"]) * M_TO_MM
-            radius_mm = (
-                float(node["radius"]) * M_TO_MM
-                if "radius" in node and node["radius"] is not None
-                else float(node["diameter"]) * 0.5 * M_TO_MM
+            sk_id = str(node.get("sketch") or "")
+            rev_flag = bool(node.get("reverse", node.get("reverse_direction", False)))
+            ax_vec: App.Vector | None = None
+            h_frame_basis: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] = (
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
             )
+            if sk_id and sk_id in nodes_by_id and sk_id in sketches:
+                sk_node = nodes_by_id[sk_id]
+                sk_wires, sk_frame = sketches[sk_id]
+                origin_mm, xdir, ydir, normal = sk_frame
+                h_frame_basis = (xdir, ydir, normal)
+                circle_prim = next(
+                    (p for p in (sk_node.get("profile") or []) if isinstance(p, dict) and str(p.get("kind") or "").lower() == "circle"),
+                    None,
+                )
+                if circle_prim is not None:
+                    cx_m = float(circle_prim.get("cx", 0.0))
+                    cy_m = float(circle_prim.get("cy", 0.0))
+                    if circle_prim.get("diameter") is not None:
+                        radius_mm = float(circle_prim["diameter"]) * 0.5 * M_TO_MM
+                    else:
+                        radius_mm = float(circle_prim["radius"]) * M_TO_MM
+                    orig_mm = _local_to_world_mm(cx_m, cy_m, origin_mm, xdir, ydir)
+                else:
+                    circle_edge = next(
+                        (e for w in sk_wires for e in w.Edges if _edge_kind(e) == "circle"),
+                        None,
+                    )
+                    if circle_edge is None:
+                        raise ValueError(f"helix {nid!r} sketch {sk_id!r} requires a circle profile")
+                    radius_mm = float(circle_edge.Curve.Radius)
+                    orig_mm = App.Vector(circle_edge.Curve.Center)
+                n_sign = -1.0 if rev_flag else 1.0
+                ax_vec = App.Vector(normal[0] * n_sign, normal[1] * n_sign, normal[2] * n_sign)
+            else:
+                radius_mm = (
+                    float(node["radius"]) * M_TO_MM
+                    if "radius" in node and node["radius"] is not None
+                    else float(node["diameter"]) * 0.5 * M_TO_MM
+                )
+                orig_raw = node.get("origin") or (node.get("frame") or {}).get("origin") or [0.0, 0.0, 0.0]
+                orig_mm = App.Vector(
+                    float(orig_raw[0]) * M_TO_MM,
+                    float(orig_raw[1]) * M_TO_MM,
+                    float(orig_raw[2]) * M_TO_MM,
+                )
+                ax_raw = node.get("axis")
+                if isinstance(ax_raw, list) and len(ax_raw) == 3:
+                    cand_ax = App.Vector(float(ax_raw[0]), float(ax_raw[1]), float(ax_raw[2]))
+                    if cand_ax.Length > 1e-9:
+                        cand_ax.normalize()
+                        ax_vec = cand_ax
             if "height" in node and node["height"] is not None:
                 height_mm = float(node["height"]) * M_TO_MM
             else:
-                height_mm = float(node.get("turns", 1.0)) * pitch_mm
-            left_handed = bool(node.get("left_handed", False))
+                turns = node.get("revolutions", node.get("turns", 1.0))
+                height_mm = float(turns) * pitch_mm
+            handedness = str(node.get("handedness") or "").strip().lower()
+            left_handed = bool(
+                node.get("left_handed", False)
+                or handedness == "left"
+                or node.get("clockwise", False)
+            )
             wire = Part.makeHelix(pitch_mm, height_mm, radius_mm, 0.0, left_handed)
             start_deg = (
                 float(node["start_angle_deg"])
                 if "start_angle_deg" in node and node["start_angle_deg"] is not None
                 else math.degrees(float(node.get("start_angle", 0.0) or 0.0))
             )
-            orig_raw = node.get("origin") or (node.get("frame") or {}).get("origin") or [0.0, 0.0, 0.0]
-            orig_mm = App.Vector(
-                float(orig_raw[0]) * M_TO_MM,
-                float(orig_raw[1]) * M_TO_MM,
-                float(orig_raw[2]) * M_TO_MM,
-            )
             rot = App.Rotation(App.Vector(0, 0, 1), start_deg) if abs(start_deg) > 1e-9 else App.Rotation()
-            ax_raw = node.get("axis")
-            if isinstance(ax_raw, list) and len(ax_raw) == 3:
-                ax_vec = App.Vector(float(ax_raw[0]), float(ax_raw[1]), float(ax_raw[2]))
-                if ax_vec.Length > 1e-9:
-                    ax_vec.normalize()
-                    rot = App.Rotation(App.Vector(0, 0, 1), ax_vec).multiply(rot)
+            if ax_vec is not None and ax_vec.Length > 1e-9:
+                ax_vec.normalize()
+                rot = App.Rotation(App.Vector(0, 0, 1), ax_vec).multiply(rot)
             if orig_mm.Length > 1e-9 or abs(rot.Angle) > 1e-9:
                 wire = wire.copy()
                 wire.Placement = App.Placement(orig_mm, rot)
             h_frame = (
                 (orig_mm.x, orig_mm.y, orig_mm.z),
-                (1.0, 0.0, 0.0),
-                (0.0, 1.0, 0.0),
-                (0.0, 0.0, 1.0),
+                h_frame_basis[0],
+                h_frame_basis[1],
+                h_frame_basis[2],
             )
             sketches[nid] = ([wire], h_frame)
 

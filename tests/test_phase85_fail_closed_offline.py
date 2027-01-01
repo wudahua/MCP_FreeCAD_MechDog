@@ -255,13 +255,13 @@ def test_server_info_reports_protocol_and_addon_alignment() -> None:
 
 def test_execute_ir_invalid_input_messages() -> None:
     missing = server.freecad_execute_ir(MagicMock())
-    assert missing.isError is True
+    assert (getattr(missing, "isError", None) is True) or (getattr(missing, "is_error", None) is True)
     missing_data = json.loads(missing.content[0].text)
     assert missing_data["code"] == "IR_INVALID_INPUT"
     assert "Missing" in missing_data["message"]
 
     both = server.freecad_execute_ir(MagicMock(), ir_json="{}", ir_file="a.ir.json")
-    assert both.isError is True
+    assert (getattr(both, "isError", None) is True) or (getattr(both, "is_error", None) is True)
     both_data = json.loads(both.content[0].text)
     assert both_data["code"] == "IR_INVALID_INPUT"
     assert "Conflicting" in both_data["message"]

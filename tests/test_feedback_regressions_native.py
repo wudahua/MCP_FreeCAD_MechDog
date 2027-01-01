@@ -153,14 +153,21 @@ def test_ir_revolve_near_360_and_new_nodes_helix_sweep_mirror_pattern(tmp_path: 
     exp_mp = 0.1 * 0.06 * 0.01 - 6.0 * math.pi * 0.003 ** 2 * 0.01
     assert math.isclose(r_mp["baseline"]["volume_m3"], exp_mp, rel_tol=1e-5)
 
-    # 4. Helix + circular sweep
+    # 4. Helix + circular sweep (canonical Layer 1 sketch-backed helix)
     hx_graph = {
         "schema_version": "crosscad-ir/1.3",
         "profile_version": "1.3.0",
         "units": "meters",
         "extrude_direction_basis": "sketch_frame",
         "nodes": [
-            {"id": "hx1", "type": "helix", "pitch": 0.01, "height": 0.02, "radius": 0.015},
+            {
+                "id": "sk_hx",
+                "type": "sketch",
+                "ref": {"datum": "front", "offset": 0.0},
+                "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
+                "profile": [{"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.03}],
+            },
+            {"id": "hx1", "type": "helix", "sketch": "sk_hx", "pitch": 0.01, "height": 0.02},
             {
                 "id": "sk_c",
                 "type": "sketch",
