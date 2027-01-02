@@ -24,7 +24,7 @@ def _v15_base_nodes() -> dict[str, dict[str, Any]]:
                 {"id": "sk1", "type": "sketch", "frame": {"origin": [0.0, 0.0, 0.01], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]},
                  "profile": [{"kind": "circle", "cx": 0.0, "cy": 0.0, "diameter": 0.016}]},
                 {"id": "cut1", "type": "extrude", "sketch": "sk1", "operation": "cut", "end": "blind", "depth": 0.004,
-                 "draft_angle": 0.5235987755982988, "draft_outward": True, "flip_side_to_cut": True},
+                 "reversed": True, "draft_angle": 0.5235987755982988, "draft_outward": True, "flip_side_to_cut": True},
             ],
         },
         "two_sided_thin": {
