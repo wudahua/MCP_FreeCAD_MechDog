@@ -911,8 +911,8 @@ def get_rpc_status(ctx: Context) -> list[TextContent]:
     This tool does not use FreeCAD's GUI thread, so it remains available after
     a GUI operation times out. A ``stuck`` state identifies the operation that
     is still running and indicates that FreeCAD may need to be restarted.
-    ``version_check`` is "ok" or says whether the addon or the server needs
-    updating.
+    ``version_check`` is "ok", "package_version_mismatch", or a protocol
+    update warning. ``protocol_version_check`` checks only the RPC protocol version.
     """
     return get_rpc_status_operation(get_freecad_connection())
 
@@ -1180,19 +1180,26 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
         "crosscad_ir_version": crosscad_version,
         "conformance_level": CONFORMANCE_LEVEL,
         "parametric_lowering_modes": {
-            "partdesign": ["sketch(rectangle/circle, multi-contour)", "extrude(blind/through_all/mid_plane)"],
+            "partdesign": ["sketch(rectangle/circle, multi-contour)", "extrude(blind/through_all/through_all_both/mid_plane, both_sides)"],
             "sketch_intent_partdesign": ["sketch", "extrude", "fillet", "chamfer", "mirror"],
+            "hybrid_brep": ["base_brep(STEP SHA-256 verified)", "Body.BaseFeature + live hole/feature"],
             "brep_fallback_note": (
-                "Advanced extrude submodes (draft_angle, region_anchors, flip_side_to_cut) and "
+                "Advanced extrude submodes (draft_angle, region_anchors, flip_side_to_cut, thin, end2/depth2) and "
                 "complex circular_pattern / multi-body chains fall back to static brep mode."
             ),
         },
         "extrude_submode_support": {
             "standard_sketch_extrude": "supported_partdesign",
+            "both_sides_through_all": "supported_partdesign",
             "draft_angle_with_draft_outward": "supported_brep",
             "region_anchors_layer1": "supported_brep",
-            "flip_side_to_cut": "blocked_l0_gap",
-            "thin": "blocked_l2_gap",
+            "flip_side_to_cut": "supported_brep_v15",
+            "thin": "supported_brep_v15",
+            "end2_depth2": "supported_brep_v15",
+            "through_all_semantics": (
+                "Single-sided along resolved sketch direction by default; pass both_sides=true "
+                "or end='through_all_both' for symmetric through-all cuts/bosses."
+            ),
         },
         "freecad_cmd_detected": _detect_server_freecadcmd(),
         "restricted_mode": state.restricted_mode,
@@ -1910,9 +1917,12 @@ def freecad_assemble_parts(
     mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
     transform_13_units: str = "mm",
+    check_clashes: bool = True,
+    wrap_in_part: bool = False,
+    assembly_name: str = "Assembly",
     timeout: PositiveTimeout = 120.0,
 ) -> ToolResponse:
-    """Assemble .FCStd parts using absolute placements (translation_mm/rotation_deg/rotation_rows or transform_13 in mm or m via transform_13_units). Mates are stored as metadata only (not solved)."""
+    """Assemble .FCStd parts using absolute placements (translation_mm/rotation_deg/rotation_rows, transform_13, or row-major transform_4x4 in mm or m via transform_13_units). Mates are stored as metadata only (not solved)."""
     from pathlib import Path
     from .tools import assemble_parts
 
@@ -1922,6 +1932,9 @@ def freecad_assemble_parts(
         mates=mates,
         clash_tol_mm3=clash_tol_mm3,
         transform_13_units=transform_13_units,
+        check_clashes=check_clashes,
+        wrap_in_part=wrap_in_part,
+        assembly_name=assembly_name,
         freecadcmd=_detect_server_freecadcmd(),
         timeout=timeout,
     ))

@@ -15,7 +15,7 @@ from freecad_mcp import server
 from freecad_mcp.freecad_client import FreeCADConnection
 from freecad_mcp.operations import get_rpc_status_operation
 from freecad_mcp.server_state import ServerState
-from freecad_mcp.version import PROTOCOL_VERSION, addon_version_warning
+from freecad_mcp.version import PROTOCOL_VERSION, __version__, addon_version_warning
 from test_rpc_concurrency import running_server
 from test_rpc_handlers import rpc_module
 
@@ -35,7 +35,7 @@ def load_addon_version(path: Path = ADDON_VERSION_PATH) -> types.ModuleType:
 def matching_status(**overrides) -> dict:
     return {
         "success": True,
-        "addon_version": "0.1.24",
+        "addon_version": __version__,
         "protocol_version": PROTOCOL_VERSION,
         "execute_code_timeout": 90,
         "max_execute_code_timeout": 1800,

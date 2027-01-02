@@ -440,6 +440,33 @@ def _plan_node(
                     })
         if gaps:
             return None, gaps, warnings
+        sk_ref = node.get("ref")
+        sk_frame = _sketch_frame(node)
+        if (
+            isinstance(sk_ref, dict)
+            and isinstance(sk_ref.get("datum"), str)
+            and sk_ref["datum"] in DATUM_NORMALS
+            and isinstance(sk_frame, dict)
+            and isinstance(sk_frame.get("xdir"), list)
+            and len(sk_frame["xdir"]) == 3
+            and isinstance(sk_frame.get("ydir"), list)
+            and len(sk_frame["ydir"]) == 3
+        ):
+            n_f = _normalize(_cross(sk_frame["xdir"], sk_frame["ydir"]))
+            n_d = DATUM_NORMALS[sk_ref["datum"]]
+            cv = _cross(n_f, n_d)
+            sin_tilt = math.sqrt(cv[0] * cv[0] + cv[1] * cv[1] + cv[2] * cv[2])
+            if sin_tilt > 1e-4:
+                gaps.append({
+                    "code": "GAP_SKETCH_DATUM_FRAME_MISMATCH",
+                    "path": f"{path}.ref.datum",
+                    "node_id": nid,
+                    "message": (
+                        f"Sketch {nid!r} ref.datum={sk_ref['datum']!r} normal disagrees with frame normal "
+                        f"(|cross|={sin_tilt:.4f} > 1e-4); remove conflicting ref.datum or align frame."
+                    ),
+                })
+                return None, gaps, warnings
         return _plan_sketch(node), gaps, warnings
 
     if ntype == "extrude":

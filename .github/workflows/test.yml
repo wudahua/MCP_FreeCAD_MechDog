@@ -85,12 +85,12 @@ jobs:
             profile-dir: "v1-1"
             archive-url: "https://github.com/FreeCAD/FreeCAD/releases/download/1.1.4/FreeCAD_1.1.4-Windows-x86_64-py311.7z"
             archive-sha256: "4828741fc91ee37fafcdb97a1abacb18b04ba451ac4372d9ff7a7349b36f4d6d"
-            test-targets: "tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py tests/test_feedback_regressions_native.py tests/test_exporter_generic_native.py tests/test_v066_bench_m6_native.py tests/test_v068_bench_precision_native.py tests/test_v15_stage3_native.py"
+            test-targets: "tests/test_headless.py tests/test_headless_native.py tests/test_fem_properties.py tests/test_execute_rollback_native.py tests/test_spatial_comments_native.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py tests/test_feedback_regressions_native.py tests/test_exporter_generic_native.py tests/test_v066_bench_m6_native.py tests/test_v068_bench_precision_native.py tests/test_v15_stage3_native.py tests/test_v071_feedback_fixes_native.py"
           - freecad-version: "26.3"
             profile-dir: "v26-3"
             archive-url: "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Windows-x86_64.7z"
             archive-sha256: "097f7bb05e43770583599ed9f079ae3a70649be23a776fa7c426cb33c3413a5a"
-            test-targets: "tests/test_headless.py tests/test_fem_properties.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py tests/test_feedback_regressions_native.py tests/test_exporter_generic_native.py tests/test_v066_bench_m6_native.py tests/test_v068_bench_precision_native.py tests/test_v15_stage3_native.py"
+            test-targets: "tests/test_headless.py tests/test_fem_properties.py tests/test_crosscad_l3_native.py tests/test_crosscad_l4_native.py tests/test_parametric_tools_native.py tests/test_feedback_regressions_native.py tests/test_exporter_generic_native.py tests/test_v066_bench_m6_native.py tests/test_v068_bench_precision_native.py tests/test_v15_stage3_native.py tests/test_v071_feedback_fixes_native.py"
     steps:
       - uses: actions/checkout@v4
       - name: Checkout CrossCAD-IR v1.4.0 handoff packages

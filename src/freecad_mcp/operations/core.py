@@ -461,9 +461,13 @@ def get_rpc_status_operation(freecad: FreeCADConnection) -> ToolResponse:
 
         status = freecad.get_rpc_status()
         if isinstance(status, dict):
-            status["version_check"] = addon_version_warning(status) or "ok"
-            status["server_version"] = __version__
+            proto_warn = addon_version_warning(status)
             pkg_notice = addon_package_version_mismatch(status)
+            status["protocol_version_check"] = proto_warn or "ok"
+            status["version_check"] = proto_warn or (
+                "package_version_mismatch" if pkg_notice is not None else "ok"
+            )
+            status["server_version"] = __version__
             status["addon_version_match"] = pkg_notice is None
             if pkg_notice is not None:
                 status["package_version_notice"] = pkg_notice

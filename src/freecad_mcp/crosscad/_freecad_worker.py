@@ -442,6 +442,20 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
         vtx = Part.Vertex(pt)
         want_kind = str(anchor.get("kind") or "").lower()
         want_radius = float(anchor["radius"]) * M_TO_MM if isinstance(anchor.get("radius"), (int, float)) else None
+        raw_hint = anchor.get("hint")
+        if isinstance(raw_hint, str) and raw_hint.strip():
+            hint_lc = raw_hint.lower()
+            if not want_kind:
+                if "circle" in hint_lc or "arc" in hint_lc:
+                    want_kind = "circle"
+                elif "line" in hint_lc:
+                    want_kind = "line"
+            if want_radius is None and want_kind in ("", "circle", "arc"):
+                import re as _re
+
+                m_r = _re.search(r"\br\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", raw_hint)
+                if m_r:
+                    want_radius = float(m_r.group(1)) * M_TO_MM
         want_dir = anchor.get("dir") if isinstance(anchor.get("dir"), list) and len(anchor["dir"]) == 3 else None
         raw_len = anchor.get("length")
         want_len_mm = float(raw_len) * M_TO_MM if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and float(raw_len) > 0.0 else None
@@ -2832,7 +2846,7 @@ def _compile_part_shape(
                 angle_deg = float(node["angle_deg"])
             else:
                 angle_deg = math.degrees(float(node.get("angle", 2.0 * math.pi)))
-            if 359.999 <= abs(angle_deg) <= 360.001:
+            if 359.985 <= abs(angle_deg) <= 360.015:
                 angle_deg = math.copysign(360.0, angle_deg)
             rev_tools = [_solid_clean(f.revolve(p1, axis_dir, angle_deg)) for f in faces]
             tool = _binary_tree_fuse(rev_tools) if len(rev_tools) > 1 else rev_tools[0]
@@ -2943,7 +2957,14 @@ def _compile_part_shape(
                 d2_mm = d1_mm * math.tan(float(node["angle"]))
             else:
                 d2_mm = d1_mm
-            active_solid = _solid_clean(active_solid.makeChamfer(d1_mm, d2_mm, edges))
+            try:
+                active_solid = _solid_clean(active_solid.makeChamfer(d1_mm, d2_mm, edges))
+            except Exception as exc:
+                bb = active_solid.BoundBox
+                raise ValueError(
+                    f"OCCT_CHAMFER_FAILED: chamfer {nid!r} (d1={d1_mm:.4f} mm, d2={d2_mm:.4f} mm, "
+                    f"edges={len(edges)}, bbox=[{bb.XLength:.2f},{bb.YLength:.2f},{bb.ZLength:.2f}] mm) failed: {exc}"
+                ) from exc
             bodies[nid] = active_solid
 
         elif ntype == "surface_planar":
@@ -3386,7 +3407,15 @@ def _compile_part_shape(
                 raise ValueError(f"shell {nid!r} has no active solid")
             t_mm = float(node["thickness"]) * M_TO_MM
             rem = [f for _, f in _match_faces(active_solid, node.get("remove_faces") or [])]
-            active_solid = _solid_clean(active_solid.makeThickness(rem, -t_mm, 1e-3))
+            try:
+                active_solid = _solid_clean(active_solid.makeThickness(rem, -t_mm, 1e-3))
+            except Exception as exc:
+                bb = active_solid.BoundBox
+                raise ValueError(
+                    f"OCCT_SHELL_FAILED: shell {nid!r} (thickness={t_mm:.4f} mm, "
+                    f"removed_faces={len(rem)}, total_faces={len(active_solid.Faces)}, "
+                    f"bbox=[{bb.XLength:.2f},{bb.YLength:.2f},{bb.ZLength:.2f}] mm) failed: {exc}"
+                ) from exc
             bodies[nid] = active_solid
 
         elif ntype == "draft":
@@ -4458,7 +4487,7 @@ def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[s
                 return None
         elif n["type"] == "extrude":
             end_c = str(n.get("end") or n.get("end_condition") or "blind")
-            if end_c not in ("blind", "through_all", "mid_plane"):
+            if end_c not in ("blind", "through_all", "through_all_both", "mid_plane"):
                 return None
     # First extrude must be boss
     ext_nodes = [n for n in nodes if n["type"] == "extrude"]
@@ -4536,25 +4565,45 @@ def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[s
             eff_dir = _resolve_extrude_dir(n, sk_node, basis)
             go_neg_z = eff_dir[2] < 0.0
             nid = str(n["id"])
+            both_sides = bool(n.get("both_sides", False)) or end_c == "through_all_both"
             if op == "boss":
                 pad = body.newObject("PartDesign::Pad", nid)
                 created_objs.append(pad)
                 pad.Profile = sk
-                pad.Length = float(n["depth"]) * M_TO_MM
-                pad.Midplane = end_c == "mid_plane"
-                pad.Reversed = go_neg_z if end_c != "mid_plane" else False
+                if end_c in ("through_all", "through_all_both"):
+                    pad.Type = "ThroughAll"
+                    if both_sides:
+                        if "SideType" in pad.PropertiesList:
+                            pad.SideType = "Symmetric"
+                        else:
+                            pad.Midplane = True
+                    else:
+                        pad.Midplane = False
+                    pad.Reversed = go_neg_z if not both_sides else False
+                else:
+                    pad.Length = float(n["depth"]) * M_TO_MM
+                    pad.Midplane = end_c == "mid_plane"
+                    pad.Reversed = go_neg_z if end_c != "mid_plane" else False
             else:
                 pkt = body.newObject("PartDesign::Pocket", nid)
                 created_objs.append(pkt)
                 pkt.Profile = sk
-                # Sketch on XY_Plane with cut going +Z requires Reversed=True on PartDesign::Pocket
-                pkt.Reversed = (not go_neg_z) if end_c != "mid_plane" else False
-                if end_c == "through_all":
+                if end_c in ("through_all", "through_all_both"):
                     pkt.Type = "ThroughAll"
+                    if both_sides:
+                        if "SideType" in pkt.PropertiesList:
+                            pkt.SideType = "Symmetric"
+                        else:
+                            pkt.Midplane = True
+                    else:
+                        pkt.Midplane = False
+                    # Sketch on XY_Plane with cut going +Z requires Reversed=True on PartDesign::Pocket
+                    pkt.Reversed = (not go_neg_z) if not both_sides else False
                 else:
                     pkt.Type = "Length"
                     pkt.Length = float(n["depth"]) * M_TO_MM
                     pkt.Midplane = end_c == "mid_plane"
+                    pkt.Reversed = (not go_neg_z) if end_c != "mid_plane" else False
             notes.append({"node_id": nid, "kind": "parametric_partdesign", "operation": op, "end": end_c})
 
         doc.recompute()
@@ -4788,7 +4837,10 @@ def _try_build_parametric_revolved_shaft(doc: Any, graph: dict[str, Any]) -> tup
     rev = body.newObject("PartDesign::Revolution", str(rev_n["id"]))
     rev.Profile = sk
     rev.ReferenceAxis = (z_ax, [""])
-    rev.Angle = float(rev_n.get("angle_deg", 360.0))
+    rev_ang_deg = float(rev_n.get("angle_deg", 360.0))
+    if 359.985 <= abs(rev_ang_deg) <= 360.015:
+        rev_ang_deg = math.copysign(360.0, rev_ang_deg)
+    rev.Angle = rev_ang_deg
     doc.recompute()
 
     # Match chamfer edge by radius & |z| from IR edge anchor (revolved about world Z axis)
@@ -5497,8 +5549,15 @@ def _try_build_parametric_sketch_intent_part(
                     else:
                         feat.Midplane = True
                     feat.Length = float(node["depth"]) * M_TO_MM
-                elif end_c == "through_all":
+                elif end_c in ("through_all", "through_all_both"):
+                    both_sides = bool(node.get("both_sides", False)) or end_c == "through_all_both"
                     feat.Type = "ThroughAll"
+                    if both_sides:
+                        if "SideType" in feat.PropertiesList:
+                            feat.SideType = "Symmetric"
+                        else:
+                            feat.Midplane = True
+                        feat.Reversed = False
                 else:
                     feat.Type = "Length"
                     feat.Length = float(node["depth"]) * M_TO_MM

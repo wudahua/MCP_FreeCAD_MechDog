@@ -497,13 +497,16 @@ def assemble_parts(
     mates: list[dict[str, Any]] | None = None,
     clash_tol_mm3: float = 1e-3,
     transform_13_units: str = "mm",
+    check_clashes: bool = True,
+    wrap_in_part: bool = False,
+    assembly_name: str = "Assembly",
     freecadcmd: list[str] | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Assemble .FCStd parts using absolute placements and store mates as metadata only.
 
     ``transform_13_units`` controls translation units (``"mm"`` default, or ``"m"``) for
-    ``transform_13[9:12]`` unless overridden per-part via ``part["transform_13_units"]``.
+    ``transform_13[9:12]`` and ``transform_4x4`` unless overridden per-part.
     """
     if not parts:
         return {"ok": False, "native_called": False, "error": "parts must be non-empty"}
@@ -522,6 +525,9 @@ def assemble_parts(
             "mates": mates or [],
             "clash_tol_mm3": clash_tol_mm3,
             "transform_13_units": units,
+            "check_clashes": bool(check_clashes),
+            "wrap_in_part": bool(wrap_in_part),
+            "assembly_name": str(assembly_name or "Assembly"),
         },
         freecadcmd=freecadcmd,
         timeout=timeout,

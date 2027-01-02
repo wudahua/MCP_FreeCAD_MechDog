@@ -67,7 +67,8 @@ def test_get_rpc_status_operation_reports_package_version_fields() -> None:
 
     resp = get_rpc_status_operation(_FakeFC())  # type: ignore[arg-type]
     payload = json.loads(resp[0].text)
-    assert payload["version_check"] == "ok"
+    assert payload["protocol_version_check"] == "ok"
+    assert payload["version_check"] == "package_version_mismatch"
     assert payload["server_version"] == __version__
     assert payload["addon_version_match"] is False
     assert "0.1.24" in payload["package_version_notice"]

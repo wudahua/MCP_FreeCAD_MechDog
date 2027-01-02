@@ -99,7 +99,7 @@ def test_v068_multi_disjoint_loop_extrude_and_revolve_groove(tmp_path: Path) -> 
             {
                 "id": "sk_gr",
                 "type": "sketch",
-                "ref": {"datum": "front", "offset": 0.0},
+                "ref": {"datum": "top", "offset": 0.0},
                 "frame": {"origin": [0.0, 0.0, 0.0], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 0.0, 1.0]},
                 "profile": [
                     {"kind": "rectangle", "cx": 0.009, "cy": 0.008, "width": 0.004, "height": 0.002},

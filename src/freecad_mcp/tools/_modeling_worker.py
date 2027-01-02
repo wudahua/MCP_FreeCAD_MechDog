@@ -251,6 +251,36 @@ def _face_type_census(shape: Part.Shape) -> dict[str, int]:
     return census
 
 
+def _face_type_area_mm2(shape: Part.Shape) -> dict[str, float]:
+    areas: dict[str, float] = {
+        "Plane": 0.0,
+        "Cylinder": 0.0,
+        "Cone": 0.0,
+        "Sphere": 0.0,
+        "Torus": 0.0,
+        "BSplineSurface": 0.0,
+        "other": 0.0,
+    }
+    for face in getattr(shape, "Faces", []):
+        sname = type(face.Surface).__name__.lower()
+        fa = float(face.Area)
+        if "plane" in sname:
+            areas["Plane"] += fa
+        elif "cylinder" in sname:
+            areas["Cylinder"] += fa
+        elif "cone" in sname:
+            areas["Cone"] += fa
+        elif "sphere" in sname:
+            areas["Sphere"] += fa
+        elif "torus" in sname:
+            areas["Torus"] += fa
+        elif "bspline" in sname:
+            areas["BSplineSurface"] += fa
+        else:
+            areas["other"] += fa
+    return areas
+
+
 def _shape_center_of_mass_mm(shape: Part.Shape) -> list[float] | None:
     solids = list(getattr(shape, "Solids", []))
     if not solids:
@@ -397,7 +427,14 @@ def _target_measure_object(doc: Any, name: str | None) -> Any:
     res_name = doc.Meta.get("crosscad_result_object")
     if res_name and doc.getObject(res_name) is not None:
         return doc.getObject(res_name)
-    shaped = [o for o in doc.Objects if hasattr(o, "Shape") and o.Shape is not None and not o.Shape.isNull()]
+    shaped = []
+    for o in doc.Objects:
+        try:
+            shp = getattr(o, "Shape", None)
+            if shp is not None and not shp.isNull():
+                shaped.append(o)
+        except Exception:
+            continue
     if shaped:
         return shaped[-1]
     raise ValueError("No PartDesign::Body or solid shape object exists in document")
@@ -973,6 +1010,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
     bb = shape.optimalBoundingBox()
     inertia_com = _shape_inertia_com_kg_m2(shape, solids, com_list)
     face_census = _face_type_census(shape)
+    face_areas = _face_type_area_mm2(shape)
     tip_obj = getattr(body, "Tip", None)
     tip_name = tip_obj.Name if tip_obj is not None else None
 
@@ -1006,8 +1044,11 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
         "body_name": body.Name,
         "body_tip": tip_name,
         "volume_mm3": vol_mm3,
+        "volume_m3": vol_mm3 * 1e-9,
         "area_mm2": area_mm2,
+        "area_m2": area_mm2 * 1e-6,
         "center_of_mass_mm": com_list,
+        "center_of_mass_m": [float(c) * 1e-3 for c in com_list] if com_list is not None else None,
         "tight_bbox_mm": {
             "min": [float(bb.XMin), float(bb.YMin), float(bb.ZMin)],
             "max": [float(bb.XMax), float(bb.YMax), float(bb.ZMax)],
@@ -1025,6 +1066,7 @@ def _measure_body_dict(doc: Any, body: Any, expect: dict[str, Any] | None = None
         "topology_note": "OCCT seam edges/vertices on periodic cylinders/spheres may differ from SolidWorks/Creo counts.",
         "face_type_census": face_census,
         "face_type_census_lower": {k.lower(): v for k, v in face_census.items()},
+        "face_type_area_mm2": face_areas,
         "is_valid": bool(shape.isValid()),
         "errored_objects": errored,
         "errored_details": errored_details,
@@ -1104,6 +1146,25 @@ def _save_doc_no_bak(doc: Any, out_fcstd: str) -> None:
 
 
 def _placement_from_spec(spec: dict[str, Any], default_t13_units: str = "mm") -> App.Placement:
+    t4 = spec.get("transform_4x4")
+    if isinstance(t4, list):
+        if len(t4) == 4 and all(isinstance(row, list) and len(row) == 4 for row in t4):
+            flat = [float(v) for row in t4 for v in row]
+        elif len(t4) == 16:
+            flat = [float(v) for v in t4]
+        else:
+            raise ValueError(f"Unsupported transform_4x4 shape (expected 16 floats or 4x4 matrix): {t4!r}")
+        units = str(spec.get("transform_units") or spec.get("transform_13_units") or default_t13_units).strip().lower()
+        if units not in ("mm", "m"):
+            raise ValueError(f"Unsupported transform_units: {units!r} (expected 'mm' or 'm')")
+        pos_scale = 1000.0 if units == "m" else 1.0
+        mat = App.Matrix(
+            flat[0], flat[1], flat[2], flat[3] * pos_scale,
+            flat[4], flat[5], flat[6], flat[7] * pos_scale,
+            flat[8], flat[9], flat[10], flat[11] * pos_scale,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        return App.Placement(mat)
     t13 = spec.get("transform_13")
     if isinstance(t13, list) and len(t13) == 13:
         r = [float(x) for x in t13[:9]]
@@ -1161,29 +1222,44 @@ def run_modeling_job(job_path: str) -> None:
         t13_units = str(job.get("transform_13_units") or "mm").strip().lower()
         if t13_units not in ("mm", "m"):
             raise ValueError(f"Unsupported transform_13_units: {t13_units!r} (expected 'mm' or 'm')")
-        asm_doc = App.newDocument("Assembly")
+        check_clashes = bool(job.get("check_clashes", True))
+        wrap_in_part = bool(job.get("wrap_in_part", False))
+        assembly_name = str(job.get("assembly_name") or "Assembly")
+        asm_doc = App.newDocument(assembly_name)
+        part_group = asm_doc.addObject("App::Part", assembly_name) if wrap_in_part else None
         placed_names: list[str] = []
+        shape_cache: dict[tuple[str, str | None], Part.Shape] = {}
         closed = False
         try:
             for item in job["parts"]:
-                src_doc = App.openDocument(str(item["fcstd_path"]))
-                try:
-                    src_name = item.get("body") or src_doc.Meta.get("crosscad_result_object")
-                    src_obj = src_doc.getObject(src_name) if src_name else None
-                    if src_obj is None:
-                        bodies = [o for o in src_doc.Objects if o.TypeId == "PartDesign::Body"]
-                        src_obj = bodies[0] if bodies else src_doc.Objects[0]
-                    shape = src_obj.Shape.copy()
-                finally:
-                    App.closeDocument(src_doc.Name)
+                src_path = str(item["fcstd_path"])
+                src_key = (src_path, item.get("body"))
+                base_shape = shape_cache.get(src_key)
+                if base_shape is None:
+                    src_doc = App.openDocument(src_path)
+                    try:
+                        src_name = item.get("body") or src_doc.Meta.get("crosscad_result_object")
+                        src_obj = src_doc.getObject(src_name) if src_name else None
+                        if src_obj is None:
+                            bodies = [o for o in src_doc.Objects if o.TypeId == "PartDesign::Body"]
+                            src_obj = bodies[0] if bodies else src_doc.Objects[0]
+                        base_shape = src_obj.Shape.copy()
+                        shape_cache[src_key] = base_shape
+                    finally:
+                        App.closeDocument(src_doc.Name)
+                shape = base_shape.copy()
                 shape.Placement = _placement_from_spec(item, default_t13_units=t13_units)
                 obj = asm_doc.addObject("Part::Feature", str(item["name"]))
                 obj.Shape = shape
+                if part_group is not None:
+                    part_group.addObject(obj)
                 placed_names.append(obj.Name)
             meta = dict(asm_doc.Meta)
             meta["crosscad_mates"] = json.dumps(mates, ensure_ascii=False)
             meta["crosscad_components"] = json.dumps(placed_names)
             meta["crosscad_mates_mode"] = "metadata_only"
+            if part_group is not None:
+                meta["crosscad_result_object"] = part_group.Name
             asm_doc.Meta = meta
             asm_doc.recompute()
             _save_doc_no_bak(asm_doc, out_fcstd)
@@ -1224,30 +1300,40 @@ def run_modeling_job(job_path: str) -> None:
             census = _face_type_census(compound)
             clashes: list[dict[str, Any]] = []
             clash_tol = float(job.get("clash_tol_mm3", 1e-3))
-            for i in range(len(objs)):
-                for j in range(i + 1, len(objs)):
-                    inter = objs[i].Shape.common(objs[j].Shape)
-                    ov = float(inter.Volume) if not inter.isNull() else 0.0
-                    if ov > clash_tol:
-                        clashes.append({
-                            "part_a": objs[i].Name,
-                            "part_b": objs[j].Name,
-                            "overlap_volume_mm3": ov,
-                        })
+            if check_clashes:
+                obj_bbs = [o.Shape.BoundBox for o in objs]
+                for i in range(len(objs)):
+                    for j in range(i + 1, len(objs)):
+                        if not obj_bbs[i].intersect(obj_bbs[j]):
+                            continue
+                        inter = objs[i].Shape.common(objs[j].Shape)
+                        ov = float(inter.Volume) if not inter.isNull() else 0.0
+                        if ov > clash_tol:
+                            clashes.append({
+                                "part_a": objs[i].Name,
+                                "part_b": objs[j].Name,
+                                "overlap_volume_mm3": ov,
+                            })
             stored_mates = json.loads(reloaded.Meta.get("crosscad_mates", "[]"))
             payload = {
                 "ok": True,
                 "verify_mode": "final_reload",
                 "fcstd_path": out_fcstd,
+                "assembly_name": assembly_name,
+                "wrapped_in_part": wrap_in_part,
                 "part_count": len(objs),
+                "unique_source_count": len(shape_cache),
                 "mate_count": len(stored_mates),
                 "mates_mode": "metadata_only",
-                "mates_note": "Mates are stored as document metadata only; FreeCAD assembly solver constraints are not solved. Pass absolute placements (transform_13 in mm or m via transform_13_units).",
+                "mates_note": "Mates are stored as document metadata only; FreeCAD assembly solver constraints are not solved. Pass absolute placements (transform_13 or row-major transform_4x4 in mm or m via transform_13_units).",
                 "transform_13_units": t13_units,
                 "placements": placements,
                 "total_volume_mm3": total_vol,
+                "total_volume_m3": total_vol * 1e-9,
                 "total_area_mm2": total_area,
+                "total_area_m2": total_area * 1e-6,
                 "center_of_mass_mm": com_mm,
+                "center_of_mass_m": [float(c) * 1e-3 for c in com_mm] if com_mm is not None else None,
                 "tight_bbox_mm": {
                     "min": [float(bb.XMin), float(bb.YMin), float(bb.ZMin)],
                     "max": [float(bb.XMax), float(bb.YMax), float(bb.ZMax)],
@@ -1255,10 +1341,15 @@ def run_modeling_job(job_path: str) -> None:
                     "dy": float(bb.YLength),
                     "dz": float(bb.ZLength),
                 },
+                "tight_bbox_m": {
+                    "min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
+                    "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3],
+                },
                 "face_type_census": census,
                 "face_type_census_lower": {k.lower(): v for k, v in census.items()},
+                "clashes_checked": check_clashes,
                 "clashes": clashes,
-                "clash_free": len(clashes) == 0,
+                "clash_free": len(clashes) == 0 if check_clashes else None,
                 "freecad_version": ".".join(App.Version()[:3]),
                 "occt_version": Part.OCC_VERSION,
             }
