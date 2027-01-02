@@ -9005,6 +9005,13 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             "shape_summary": _collect_shape_summary(bodies or top_geom),
         }
 
+    for _sn in nodes:
+        if isinstance(_sn, dict) and _sn.get("type") == "sketch" and isinstance(_sn.get("frame"), dict):
+            _ref_sync = _sketch_ref_from_frame(_sn["frame"])
+            if _ref_sync is not None:
+                _sn["ref"] = _ref_sync
+            else:
+                _sn.pop("ref", None)
     use_v15 = _graph_uses_v15_features(nodes)
     ir_graph = _scrub_neg_zero({
         "schema_version": "crosscad-ir/1.5" if use_v15 else "crosscad-ir/1.4",
