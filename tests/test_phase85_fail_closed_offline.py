@@ -90,24 +90,75 @@ def test_adapter_l2_promotes_undeclared_vendor_field() -> None:
 
 
 @pytest.mark.parametrize(
-    "extra",
+    "extra,expect_code",
     [
-        {"flip_side_to_cut": True},
-        {"region_anchors": [[0.01, 0.01]]},
-        {"draft_angle": 0.05, "draft_outward": False},
-        {"thin": True, "thin_thickness": 0.002},
+        ({"flip_side_to_cut": True}, "GAP_UNSUPPORTED_SUBMODE"),
+        ({"draft_angle": 0.05}, "GAP_EXT_PRECONDITION_FAILED"),
+        ({"thin": True, "thin_thickness": 0.002}, "GAP_UNSUPPORTED_SUBMODE"),
     ],
 )
-def test_adapter_l2_blocks_uncalibrated_extrude_submodes(extra: dict[str, Any]) -> None:
+def test_adapter_l2_blocks_uncalibrated_extrude_submodes(extra: dict[str, Any], expect_code: str) -> None:
     res = adapter.evaluate(_base_box_extrude_ir(**extra), level="L2")
     assert res["native_called"] is False
     assert res["compiled"] is False
-    assert any(g.get("code") == "GAP_UNSUPPORTED_SUBMODE" for g in res["gaps"]), res
+    assert any(g.get("code") == expect_code for g in res["gaps"]), res
 
     sres = adapter.evaluate(_base_surface_extrude_ir(**extra), level="L2")
     assert sres["native_called"] is False
     assert sres["compiled"] is False
-    assert (not sres["accepted"]) or any(g.get("code") == "GAP_UNSUPPORTED_SUBMODE" for g in sres["gaps"]), sres
+    assert (not sres["accepted"]) or any(
+        g.get("code") in ("GAP_UNSUPPORTED_SUBMODE", "GAP_EXT_PRECONDITION_FAILED") for g in sres["gaps"]
+    ), sres
+
+
+def test_adapter_l2_allows_calibrated_draft_and_clean_region_anchors() -> None:
+    g_draft = _base_box_extrude_ir(draft_angle=0.05, draft_outward=True)
+    r_draft = adapter.evaluate(g_draft, level="L2")
+    assert r_draft["native_called"] is False
+    assert r_draft["accepted"] is True
+    assert r_draft["compiled"] is True
+    assert r_draft["plan_steps"][1]["draft_outward"] is True
+    assert r_draft["plan_steps"][1]["draft_angle_deg"] > 2.8
+
+    g_reg = _base_box_extrude_ir(region_anchors=[[0.01, 0.01]])
+    r_reg = adapter.evaluate(g_reg, level="L2")
+    assert r_reg["native_called"] is False
+    assert r_reg["accepted"] is True
+    assert r_reg["compiled"] is True
+    assert r_reg["plan_steps"][1]["region_anchors_count"] == 1
+
+    # surface_extrude must still fail closed for draft_angle & region_anchors
+    sr_draft = adapter.evaluate(_base_surface_extrude_ir(draft_angle=0.05, draft_outward=False), level="L2")
+    assert sr_draft["compiled"] is False
+    assert any(g.get("code") == "GAP_UNSUPPORTED_SUBMODE" for g in sr_draft["gaps"])
+
+    # Leaked Layer-0 region_index must still be rejected by @v1.4.5 L0
+    g_leak = _base_box_extrude_ir(region_anchors=[{"near": [0.01, 0.01, 0.0], "region_index": 0}])
+    r_leak = adapter.evaluate(g_leak, level="L2")
+    assert r_leak["accepted"] is False
+    assert "TOPOLOGY_INDEX_IN_EXCHANGE" in r_leak["codes"]
+
+
+def test_adapter_warning_details_marks_advisory_handled() -> None:
+    graph = _base_box_extrude_ir(draft_angle=0.05, draft_outward=False)
+    graph["extrude_direction_basis"] = "canonical_datum"
+    graph["nodes"][0]["ref"] = {"datum": "front", "offset": 0.01}
+    graph["nodes"][0]["frame"] = {"origin": [0.0, 0.0, 0.01], "xdir": [1.0, 0.0, 0.0], "ydir": [0.0, 1.0, 0.0]}
+    res = adapter.evaluate(graph, level="L2")
+    details = res.get("warning_details") or []
+    assert any(d["code"] == "UNCALIBRATED_EXTRUDE_SUBMODE" and d["severity"] == "warning" and d["handled"] is False for d in details)
+
+    # Synthetic advisory classification check
+    ad = adapter._build_warning_details(
+        [{"code": "OVERLAPPING_CONTOURS_EVEN_ODD_ADVISORY", "message": "ok"}],
+        ["CROSSCAD_OFFSET_FACE_FLIPPED_FRAME_KEPT"],
+    )
+    assert all(d["severity"] == "info" and d["handled"] is True for d in ad)
+
+
+def test_compiler_extracts_v064_worker_error_codes() -> None:
+    assert compiler._extract_worker_error_code("REGION_ANCHOR_NOT_FOUND: nope", "") == "REGION_ANCHOR_NOT_FOUND"
+    assert compiler._extract_worker_error_code("OCCT_FILLET_TOPOLOGY_ERROR: TopoDS::Vertex", "") == "OCCT_FILLET_TOPOLOGY_ERROR"
 
 
 def test_adapter_l2_allows_zero_or_empty_extrude_submodes() -> None:
@@ -253,15 +304,36 @@ def test_server_info_reports_protocol_and_addon_alignment() -> None:
     assert "sketch_intent_partdesign" in data["parametric_lowering_modes"]
 
 
+def _is_tool_error(res: Any) -> bool:
+    return (getattr(res, "isError", None) is True) or (getattr(res, "is_error", None) is True)
+
+
 def test_execute_ir_invalid_input_messages() -> None:
     missing = server.freecad_execute_ir(MagicMock())
-    assert (getattr(missing, "isError", None) is True) or (getattr(missing, "is_error", None) is True)
+    assert _is_tool_error(missing)
     missing_data = json.loads(missing.content[0].text)
     assert missing_data["code"] == "IR_INVALID_INPUT"
     assert "Missing" in missing_data["message"]
 
     both = server.freecad_execute_ir(MagicMock(), ir_json="{}", ir_file="a.ir.json")
-    assert (getattr(both, "isError", None) is True) or (getattr(both, "is_error", None) is True)
+    assert _is_tool_error(both)
     both_data = json.loads(both.content[0].text)
     assert both_data["code"] == "IR_INVALID_INPUT"
     assert "Conflicting" in both_data["message"]
+
+    # FC-6: file path accidentally passed to ir_json should give clear guidance
+    path_as_json = server.freecad_execute_ir(MagicMock(), ir_json="E:/demo/parts/link.ir.json")
+    assert _is_tool_error(path_as_json)
+    p_data = json.loads(path_as_json.content[0].text)
+    assert p_data["code"] == "IR_INVALID_INPUT"
+    assert "ir_file" in p_data["message"]
+
+    bad_json = server.freecad_execute_ir(MagicMock(), ir_json="{not valid json")
+    assert _is_tool_error(bad_json)
+    b_data = json.loads(bad_json.content[0].text)
+    assert b_data["code"] == "IR_INVALID_JSON"
+
+    not_obj = server.freecad_execute_ir(MagicMock(), ir_json="[1, 2, 3]")
+    assert _is_tool_error(not_obj)
+    n_data = json.loads(not_obj.content[0].text)
+    assert n_data["code"] == "IR_INVALID_INPUT"

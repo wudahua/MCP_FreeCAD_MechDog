@@ -24,6 +24,8 @@ _KNOWN_WORKER_ERROR_CODES: tuple[str, ...] = (
     "CROSSCAD_GAP_REJECTED",
     "FILLET_DEGRADED_SKIPPED_EDGES",
     "ASSEMBLY_COMPONENT_FAILED",
+    "REGION_ANCHOR_NOT_FOUND",
+    "OCCT_FILLET_TOPOLOGY_ERROR",
     "OCCT_FILLET_CRITICAL_RADIUS",
     "OCCT_FILLET_INVALID_SOLID",
     "EDGE_ANCHOR_NOT_FOUND",
@@ -152,6 +154,7 @@ def compile_ir_graph(
             "codes": check["codes"],
             "gaps": check["gaps"],
             "warnings": check["warnings"],
+            "warning_details": check.get("warning_details", []),
         }
 
     cmd = _resolve_freecadcmd(freecadcmd)
@@ -192,6 +195,7 @@ def compile_ir_graph(
         data = json.loads(res_path.read_text(encoding="utf-8"))
         data["native_called"] = True
         data["warnings"] = check["warnings"]
+        data["warning_details"] = check.get("warning_details", [])
         return _apply_fail_closed_post_checks(
             data,
             baseline_file=baseline_file,

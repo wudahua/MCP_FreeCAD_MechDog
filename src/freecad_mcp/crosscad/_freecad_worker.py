@@ -603,7 +603,7 @@ def _apply_fillet_robust(
             })
         return cand, None
 
-    # Fallback: chain-by-chain (when propagate_tangent=True), then single-edge isolation.
+    # Fallback: Stage A (sliver exclusion) + Stage B (binary-split divide-and-conquer).
     sigs = [_edge_signature(e) for e in sharp_edges]
     cur_solid = solid
     applied_indices: set[int] = set()
@@ -612,74 +612,108 @@ def _apply_fillet_robust(
     min_applied_r_mm = r_mm
     mutated = False
 
-    chains = _collect_tangent_chains(sharp_edges) if propagate_tangent else [[i] for i in range(len(sharp_edges))]
-    remaining_indices: list[int] = []
-    if propagate_tangent:
-        for chain in chains:
-            if len(chain) <= 1:
-                remaining_indices.extend(chain)
-                continue
-            live_chain: list[Part.Edge] = []
-            live_ok = True
-            for ci in chain:
-                le = sharp_edges[ci] if not mutated else _relocate_edge_on_solid(cur_solid, sigs[ci])
-                if le is None:
-                    live_ok = False
-                    break
-                live_chain.append(le)
-            if not live_ok:
-                remaining_indices.extend(chain)
-                continue
-            trial, r_used, _ = _try_make_fillet_backoff(cur_solid, live_chain, r_mm)
-            if trial is not None:
-                cur_solid = trial
-                mutated = True
-                min_applied_r_mm = min(min_applied_r_mm, r_used)
-                applied_indices.update(chain)
-            else:
-                remaining_indices.extend(chain)
-    else:
-        remaining_indices = list(range(len(sharp_edges)))
+    def _record_skip(idx: int, err: Exception | None) -> None:
+        skipped_edges.append({
+            "edge_index": idx,
+            "midpoint_m": [round(c * 1e-3, 9) for c in sigs[idx]["mid"]],
+            "length_m": round(float(sigs[idx]["length"]) * 1e-3, 9),
+            "error": str(err) if err is not None else "fillet failed",
+        })
 
-    for idx in remaining_indices:
-        if idx in applied_indices or idx in consumed_indices:
-            continue
-        live_edge = sharp_edges[idx] if not mutated else _relocate_edge_on_solid(cur_solid, sigs[idx])
-        if live_edge is None:
-            if mutated:
-                consumed_indices.add(idx)
+    def _apply_bisect_batch(indices: list[int]) -> None:
+        nonlocal cur_solid, mutated, min_applied_r_mm, last_exc, filtered_smooth_seams
+        if not indices:
+            return
+        live_pairs: list[tuple[int, Part.Edge]] = []
+        for idx in indices:
+            if idx in applied_indices or idx in consumed_indices:
                 continue
-            skipped_edges.append({
-                "edge_index": idx,
-                "midpoint_m": [round(c * 1e-3, 9) for c in sigs[idx]["mid"]],
-                "length_m": round(float(sigs[idx]["length"]) * 1e-3, 9),
-                "error": "edge not found on solid",
-            })
-            continue
-        if _is_smooth_tangent_seam(cur_solid, live_edge):
-            filtered_smooth_seams += 1
-            continue
-        trial, r_used, err = _try_make_fillet_backoff(cur_solid, [live_edge], r_mm)
+            le = sharp_edges[idx] if not mutated else _relocate_edge_on_solid(cur_solid, sigs[idx])
+            if le is None:
+                if mutated:
+                    consumed_indices.add(idx)
+                else:
+                    _record_skip(idx, RuntimeError("edge not found on solid"))
+                continue
+            if mutated and _is_smooth_tangent_seam(cur_solid, le):
+                filtered_smooth_seams += 1
+                continue
+            live_pairs.append((idx, le))
+        if not live_pairs:
+            return
+        trial, r_used, err = _try_make_fillet_backoff(cur_solid, [p[1] for p in live_pairs], r_mm)
         if trial is not None:
             cur_solid = trial
             mutated = True
             min_applied_r_mm = min(min_applied_r_mm, r_used)
-            applied_indices.add(idx)
+            applied_indices.update(p[0] for p in live_pairs)
+            return
+        last_exc = err
+        if len(live_pairs) == 1:
+            _record_skip(live_pairs[0][0], err)
+            return
+        mid = len(live_pairs) // 2
+        _apply_bisect_batch([p[0] for p in live_pairs[:mid]])
+        _apply_bisect_batch([p[0] for p in live_pairs[mid:]])
+
+    sliver_thresh_mm = r_mm * 1.05
+    normal_indices = [i for i, e in enumerate(sharp_edges) if float(e.Length) > sliver_thresh_mm]
+    sliver_indices = [i for i, e in enumerate(sharp_edges) if float(e.Length) <= sliver_thresh_mm]
+
+    if sliver_indices and normal_indices:
+        # Stage A: try all non-sliver edges as one batch first.
+        trial, r_used, err = _try_make_fillet_backoff(
+            cur_solid, [sharp_edges[i] for i in normal_indices], r_mm
+        )
+        if trial is not None:
+            cur_solid = trial
+            mutated = True
+            min_applied_r_mm = min(min_applied_r_mm, r_used)
+            applied_indices.update(normal_indices)
         else:
             last_exc = err
-            skipped_edges.append({
-                "edge_index": idx,
-                "midpoint_m": [round(c * 1e-3, 9) for c in sigs[idx]["mid"]],
-                "length_m": round(float(sigs[idx]["length"]) * 1e-3, 9),
-                "error": str(err) if err is not None else "fillet failed",
-            })
+            _apply_bisect_batch(normal_indices)
+        _apply_bisect_batch(sliver_indices)
+    else:
+        chains = _collect_tangent_chains(sharp_edges) if propagate_tangent else []
+        remaining_indices: list[int] = []
+        if propagate_tangent and len(chains) > 1:
+            for chain in chains:
+                if len(chain) <= 1:
+                    remaining_indices.extend(chain)
+                    continue
+                live_chain: list[Part.Edge] = []
+                live_ok = True
+                for ci in chain:
+                    le = sharp_edges[ci] if not mutated else _relocate_edge_on_solid(cur_solid, sigs[ci])
+                    if le is None:
+                        live_ok = False
+                        break
+                    live_chain.append(le)
+                if not live_ok:
+                    remaining_indices.extend(chain)
+                    continue
+                trial, r_used, err = _try_make_fillet_backoff(cur_solid, live_chain, r_mm)
+                if trial is not None:
+                    cur_solid = trial
+                    mutated = True
+                    min_applied_r_mm = min(min_applied_r_mm, r_used)
+                    applied_indices.update(chain)
+                else:
+                    last_exc = err
+                    remaining_indices.extend(chain)
+        else:
+            remaining_indices = list(range(len(sharp_edges)))
+        _apply_bisect_batch(remaining_indices)
 
     if len(applied_indices) == 0:
-        msg = (
-            f"OCCT_FILLET_CRITICAL_RADIUS: fillet {nid!r} (r={r_mm:.4f} mm) failed: {last_exc}"
-            if isinstance(last_exc, Exception) and "invalid/empty solid" not in str(last_exc)
-            else f"OCCT_FILLET_INVALID_SOLID: fillet {nid!r} (r={r_mm:.4f} mm) produced null/invalid/empty solid"
-        )
+        err_str = str(last_exc) if last_exc is not None else ""
+        if "Standard_TypeMismatch" in err_str or "TopoDS::" in err_str:
+            msg = f"OCCT_FILLET_TOPOLOGY_ERROR: fillet {nid!r} (r={r_mm:.4f} mm) failed: {err_str}"
+        elif isinstance(last_exc, Exception) and "invalid/empty solid" not in err_str:
+            msg = f"OCCT_FILLET_CRITICAL_RADIUS: fillet {nid!r} (r={r_mm:.4f} mm) failed: {err_str}"
+        else:
+            msg = f"OCCT_FILLET_INVALID_SOLID: fillet {nid!r} (r={r_mm:.4f} mm) produced null/invalid/empty solid"
         raise RuntimeError(msg) from last_exc
 
     if min_applied_r_mm != r_mm:
@@ -1851,6 +1885,200 @@ def _sketch_intent_snapshot(doc: Any) -> dict[str, dict[str, Any]]:
     return snap
 
 
+def _extract_planar_regions(
+    wires: list[Part.Wire],
+    frame: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+) -> list[Part.Face]:
+    """Partition sketch plane by all edges via generalFuse and return bounded planar regions."""
+    origin_mm, xdir, ydir, _ = frame
+    all_edges = [e for w in wires for e in w.Edges]
+    if not all_edges:
+        return []
+    o = App.Vector(*origin_mm)
+    vx = App.Vector(*xdir)
+    vy = App.Vector(*ydir)
+    pts_u: list[float] = []
+    pts_v: list[float] = []
+    for e in all_edges:
+        for v in e.Vertexes:
+            d = v.Point.sub(o)
+            pts_u.append(float(d.dot(vx)))
+            pts_v.append(float(d.dot(vy)))
+        try:
+            u0, u1 = e.ParameterRange
+            for frac in (0.25, 0.5, 0.75):
+                d = e.valueAt(u0 + (u1 - u0) * frac).sub(o)
+                pts_u.append(float(d.dot(vx)))
+                pts_v.append(float(d.dot(vy)))
+        except Exception:
+            pass
+    if not pts_u or not pts_v:
+        return []
+    span_u = max(pts_u) - min(pts_u)
+    span_v = max(pts_v) - min(pts_v)
+    pad = max(span_u, span_v, 10.0) * 0.5 + 10.0
+    u_lo, u_hi = min(pts_u) - pad, max(pts_u) + pad
+    v_lo, v_hi = min(pts_v) - pad, max(pts_v) + pad
+    corners = [
+        o + vx * u_lo + vy * v_lo,
+        o + vx * u_hi + vy * v_lo,
+        o + vx * u_hi + vy * v_hi,
+        o + vx * u_lo + vy * v_hi,
+    ]
+    big_face = Part.Face(Part.makePolygon(corners + [corners[0]]))
+    fused, _ = big_face.generalFuse(all_edges)
+    regions: list[Part.Face] = []
+    for f in fused.Faces:
+        touches_outer = any(
+            v.Point.distanceToPoint(c) < 1e-3
+            for v in f.Vertexes
+            for c in corners
+        )
+        if not touches_outer and float(f.Area) > 1e-9:
+            regions.append(f)
+    return regions
+
+
+def _select_faces_by_region_anchors(
+    wires: list[Part.Wire],
+    frame: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+    region_anchors: list[Any],
+    nid: str,
+) -> list[Part.Face]:
+    """Select minimal bounded sketch regions matching Layer 1 ``region_anchors``."""
+    regions = _extract_planar_regions(wires, frame)
+    if not regions:
+        raise RuntimeError(f"REGION_ANCHOR_NOT_FOUND: extrude {nid!r} sketch produced no bounded planar regions")
+    origin_mm, xdir, ydir, normal = frame
+    o = App.Vector(*origin_mm)
+    n_vec = App.Vector(*normal)
+    selected: list[Part.Face] = []
+    for anc in region_anchors:
+        p3: App.Vector | None = None
+        if isinstance(anc, list) and len(anc) == 2:
+            p3 = _local_to_world_mm(float(anc[0]), float(anc[1]), origin_mm, xdir, ydir)
+        elif isinstance(anc, list) and len(anc) == 3:
+            raw = App.Vector(float(anc[0]) * M_TO_MM, float(anc[1]) * M_TO_MM, float(anc[2]) * M_TO_MM)
+            dist = float(raw.sub(o).dot(n_vec))
+            p3 = raw.sub(n_vec * dist)
+        elif isinstance(anc, dict):
+            pt2 = anc.get("interior_point") or anc.get("point_2d")
+            pt3 = anc.get("interior_point_3d") or anc.get("point_3d") or anc.get("near") or anc.get("center")
+            if isinstance(pt2, list) and len(pt2) == 2:
+                p3 = _local_to_world_mm(float(pt2[0]), float(pt2[1]), origin_mm, xdir, ydir)
+            elif isinstance(pt3, list) and len(pt3) == 3:
+                raw = App.Vector(float(pt3[0]) * M_TO_MM, float(pt3[1]) * M_TO_MM, float(pt3[2]) * M_TO_MM)
+                dist = float(raw.sub(o).dot(n_vec))
+                p3 = raw.sub(n_vec * dist)
+        if p3 is None:
+            raise RuntimeError(f"REGION_ANCHOR_NOT_FOUND: extrude {nid!r} invalid region anchor {anc!r}")
+        hit: Part.Face | None = None
+        for f in regions:
+            try:
+                if f.isInside(p3, 1e-4, True):
+                    hit = f
+                    break
+            except Exception:
+                continue
+        if hit is None:
+            vtx = Part.Vertex(p3)
+            best_f = min(regions, key=lambda f: float(vtx.distToShape(f)[0]))
+            if float(vtx.distToShape(best_f)[0]) <= 1e-2:
+                hit = best_f
+        if hit is None:
+            raise RuntimeError(
+                f"REGION_ANCHOR_NOT_FOUND: extrude {nid!r} region anchor {anc!r} did not match any bounded sketch region"
+            )
+        if not any(hit.isSame(prev) for prev in selected):
+            selected.append(hit)
+    return selected
+
+
+def _make_tapered_wire_solid(
+    wire: Part.Wire,
+    depth_mm: float,
+    direction: tuple[float, float, float],
+    draft_angle_rad: float,
+    draft_outward: bool,
+) -> Part.Shape:
+    """Build a tapered prism/frustum from one closed planar wire."""
+    sign = 1.0 if draft_outward else -1.0
+    tan_a = math.tan(draft_angle_rad)
+    delta = sign * depth_mm * tan_a
+    ax = _to_vec(direction)
+    edges = list(wire.Edges)
+    if len(edges) == 1 and "circle" in type(edges[0].Curve).__name__.lower():
+        r0 = float(edges[0].Curve.Radius)
+        c0 = App.Vector(edges[0].Curve.Center)
+        r1 = r0 + delta
+        if r1 <= 1e-6:
+            h_eff = r0 / tan_a
+            return _solid_clean(Part.makeCone(r0, 0.0, h_eff, c0, ax))
+        return _solid_clean(Part.makeCone(r0, r1, depth_mm, c0, ax))
+
+    # General planar wire: determine outward sign via area test on makeOffset2D.
+    ref_area = abs(float(Part.Face(wire).Area))
+    offset_wire: Part.Wire | None = None
+    last_exc: Exception | None = None
+    for try_delta in (delta, -delta):
+        for join_mode in (2, 0):
+            try:
+                cand_w = wire.makeOffset2D(try_delta, join_mode, False, False, False)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            try:
+                cand_area = abs(float(Part.Face(cand_w).Area))
+            except Exception:
+                continue
+            if (draft_outward and cand_area > ref_area) or ((not draft_outward) and cand_area < ref_area):
+                offset_wire = cand_w
+                break
+        if offset_wire is not None:
+            break
+    if offset_wire is None:
+        raise ValueError(f"Tapered extrude offset failed (delta={delta:.4f} mm): {last_exc}")
+    end_wire = offset_wire.copy()
+    end_wire.translate(_to_vec(_v_scale(direction, depth_mm)))
+    solid = Part.makeLoft([wire, end_wire], True, True)
+    if solid is None or solid.isNull() or not solid.Solids or float(solid.Volume) <= 0.0:
+        raise ValueError(f"Tapered extrude loft produced empty/invalid solid (delta={delta:.4f} mm)")
+    return _solid_clean(solid)
+
+
+def _build_tapered_single_solid(
+    face: Part.Face,
+    depth_mm: float,
+    direction: tuple[float, float, float],
+    draft_angle_rad: float,
+    draft_outward: bool,
+) -> Part.Shape:
+    outer = _make_tapered_wire_solid(face.OuterWire, depth_mm, direction, draft_angle_rad, draft_outward)
+    inner_wires = [w for w in face.Wires if not w.isSame(face.OuterWire)]
+    for iw in inner_wires:
+        hole_solid = _make_tapered_wire_solid(iw, depth_mm, direction, draft_angle_rad, not draft_outward)
+        outer = _solid_clean(outer.cut(hole_solid))
+    return outer
+
+
+def _build_extrude_slab(
+    frame: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+    direction: tuple[float, float, float],
+    active_solid: Part.Shape | None,
+    start_offset_mm: float,
+    length_mm: float,
+) -> Part.Shape:
+    origin_mm, xdir, ydir, _ = frame
+    span = max(_shape_span(active_solid) if active_solid is not None else 100.0, 100.0) * 4.0
+    p_o = App.Vector(*origin_mm)
+    vx = App.Vector(*xdir) * span
+    vy = App.Vector(*ydir) * span
+    vd = _to_vec(direction)
+    p0 = p_o + vd * start_offset_mm - vx * 0.5 - vy * 0.5
+    slab_w = Part.makePolygon([p0, p0 + vx, p0 + vx + vy, p0 + vy, p0])
+    return _solid_clean(Part.Face(slab_w).extrude(vd * length_mm))
+
+
 def _compile_part_shape(
     graph: dict[str, Any],
     *,
@@ -1949,65 +2177,115 @@ def _compile_part_shape(
                 active_solid = _solid_clean(active_solid.fuse(tool))
 
         elif ntype == "extrude":
-            if node.get("flip_side_to_cut") is True:
-                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: extrude {nid!r} flip_side_to_cut=true is unsupported")
-            if isinstance(node.get("region_anchors"), list) and len(node["region_anchors"]) > 0:
-                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: extrude {nid!r} region_anchors is unsupported")
-            _da = node.get("draft_angle")
-            if isinstance(_da, (int, float)) and not isinstance(_da, bool) and abs(float(_da)) > 1e-12:
-                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: extrude {nid!r} draft_angle={_da} is unsupported")
             if node.get("thin") is True:
                 raise RuntimeError(f"CROSSCAD_GAP_REJECTED: extrude {nid!r} thin=true is unsupported")
+            _da_raw = node.get("draft_angle")
+            draft_angle_rad = (
+                float(_da_raw)
+                if isinstance(_da_raw, (int, float)) and not isinstance(_da_raw, bool)
+                else 0.0
+            )
+            has_draft = abs(draft_angle_rad) > 1e-12
+            if has_draft and not isinstance(node.get("draft_outward"), bool):
+                raise RuntimeError(
+                    f"CROSSCAD_GAP_REJECTED: extrude {nid!r} draft_angle={draft_angle_rad} requires explicit boolean draft_outward"
+                )
+            draft_outward = bool(node.get("draft_outward", False))
+            flip_side_to_cut = node.get("flip_side_to_cut") is True
+            region_anchors = node.get("region_anchors")
+            has_regions = isinstance(region_anchors, list) and len(region_anchors) > 0
+
             sk_id = str(node["sketch"])
-            wires, _ = sketches[sk_id]
-            face = _face_from_wires(wires)
+            wires, frame = sketches[sk_id]
+            if has_regions:
+                faces = _select_faces_by_region_anchors(wires, frame, region_anchors, str(nid))
+            else:
+                faces = [_face_from_wires(wires)]
             direction = _resolve_extrude_dir(node, nodes_by_id[sk_id], basis)
+            neg_direction = (-direction[0], -direction[1], -direction[2])
             op = str(node.get("operation", "boss"))
             end_cond = str(node.get("end") or node.get("end_condition") or "blind")
 
-            if end_cond == "mid_plane":
-                depth_mm = float(node["depth"]) * M_TO_MM
-                shifted = face.copy()
-                shifted.translate(_to_vec(_v_scale(direction, -0.5 * depth_mm)))
-                tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm))))
-            elif end_cond == "through_all":
-                span = _shape_span(active_solid) * 4.0
-                shifted = face.copy()
-                shifted.translate(_to_vec(_v_scale(direction, -0.5)))
-                tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0))))
-            elif end_cond in ("up_to_next", "up_to_surface"):
-                if isinstance(node.get("depth"), (int, float)) and float(node["depth"]) > 0.0:
+            slab_start_mm = 0.0
+            slab_len_mm = 0.0
+            ext_tools: list[Part.Shape] = []
+            for f in faces:
+                if end_cond == "mid_plane":
                     depth_mm = float(node["depth"]) * M_TO_MM
-                elif active_solid is not None:
-                    bb = active_solid.BoundBox
-                    depth_mm = (
-                        abs(direction[0]) * bb.XLength
-                        + abs(direction[1]) * bb.YLength
-                        + abs(direction[2]) * bb.ZLength
-                    )
-                    if depth_mm <= 1e-6:
-                        depth_mm = _shape_span(active_solid)
+                    slab_start_mm = -0.5 * depth_mm
+                    slab_len_mm = depth_mm
+                    if has_draft:
+                        half = 0.5 * depth_mm
+                        t_pos = _build_tapered_single_solid(f, half, direction, draft_angle_rad, draft_outward)
+                        t_neg = _build_tapered_single_solid(f, half, neg_direction, draft_angle_rad, draft_outward)
+                        ext_tools.append(_solid_clean(t_pos.fuse(t_neg)))
+                    else:
+                        shifted = f.copy()
+                        shifted.translate(_to_vec(_v_scale(direction, -0.5 * depth_mm)))
+                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm)))))
+                elif end_cond == "through_all":
+                    span = _shape_span(active_solid) * 4.0
+                    slab_start_mm = -0.5
+                    slab_len_mm = span + 1.0
+                    shifted = f.copy()
+                    shifted.translate(_to_vec(_v_scale(direction, -0.5)))
+                    if has_draft:
+                        ext_tools.append(
+                            _build_tapered_single_solid(
+                                Part.Face(shifted.OuterWire) if len(shifted.Wires) == 1 else shifted,
+                                span + 1.0,
+                                direction,
+                                draft_angle_rad,
+                                draft_outward,
+                            )
+                        )
+                    else:
+                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0)))))
+                elif end_cond in ("up_to_next", "up_to_surface"):
+                    if isinstance(node.get("depth"), (int, float)) and float(node["depth"]) > 0.0:
+                        depth_mm = float(node["depth"]) * M_TO_MM
+                    elif active_solid is not None:
+                        bb = active_solid.BoundBox
+                        depth_mm = (
+                            abs(direction[0]) * bb.XLength
+                            + abs(direction[1]) * bb.YLength
+                            + abs(direction[2]) * bb.ZLength
+                        )
+                        if depth_mm <= 1e-6:
+                            depth_mm = _shape_span(active_solid)
+                    else:
+                        raise ValueError(f"extrude {nid!r} end={end_cond!r} requires depth or active solid")
+                    slab_start_mm = 0.0 if (has_draft or flip_side_to_cut) else -0.1
+                    slab_len_mm = depth_mm if (has_draft or flip_side_to_cut) else (depth_mm + 0.1)
+                    if has_draft:
+                        ext_tools.append(_build_tapered_single_solid(f, depth_mm, direction, draft_angle_rad, draft_outward))
+                    elif op == "cut" and not flip_side_to_cut:
+                        shifted = f.copy()
+                        shifted.translate(_to_vec(_v_scale(direction, -0.1)))
+                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1)))))
+                    else:
+                        ext_tools.append(_solid_clean(f.extrude(_to_vec(_v_scale(direction, depth_mm)))))
                 else:
-                    raise ValueError(f"extrude {nid!r} end={end_cond!r} requires depth or active solid")
-                if op == "cut":
-                    shifted = face.copy()
-                    shifted.translate(_to_vec(_v_scale(direction, -0.1)))
-                    tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1))))
-                else:
-                    tool = _solid_clean(face.extrude(_to_vec(_v_scale(direction, depth_mm))))
-            else:
-                depth_mm = float(node["depth"]) * M_TO_MM
-                if op == "cut":
-                    shifted = face.copy()
-                    shifted.translate(_to_vec(_v_scale(direction, -0.1)))
-                    tool = _solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1))))
-                else:
-                    tool = _solid_clean(face.extrude(_to_vec(_v_scale(direction, depth_mm))))
+                    depth_mm = float(node["depth"]) * M_TO_MM
+                    slab_start_mm = 0.0 if (has_draft or flip_side_to_cut) else -0.1
+                    slab_len_mm = depth_mm if (has_draft or flip_side_to_cut) else (depth_mm + 0.1)
+                    if has_draft:
+                        ext_tools.append(_build_tapered_single_solid(f, depth_mm, direction, draft_angle_rad, draft_outward))
+                    elif op == "cut" and not flip_side_to_cut:
+                        shifted = f.copy()
+                        shifted.translate(_to_vec(_v_scale(direction, -0.1)))
+                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1)))))
+                    else:
+                        ext_tools.append(_solid_clean(f.extrude(_to_vec(_v_scale(direction, depth_mm)))))
+
+            tool = ext_tools[0]
+            for extra_tool in ext_tools[1:]:
+                tool = _solid_clean(tool.fuse(extra_tool))
 
             if op == "boss":
                 merge = bool(node.get("merge_result", True))
                 bodies[nid] = tool
-                feature_tools[nid] = ("boss", [tool])
+                feature_tools[nid] = ("boss", ext_tools)
                 if active_solid is None or not merge:
                     active_solid = tool
                 else:
@@ -2015,8 +2293,14 @@ def _compile_part_shape(
             else:
                 if active_solid is None:
                     raise ValueError(f"extrude cut {nid!r} has no active solid")
-                feature_tools[nid] = ("cut", [tool])
-                active_solid = _solid_clean(active_solid.cut(tool))
+                if flip_side_to_cut:
+                    slab = _build_extrude_slab(frame, direction, active_solid, slab_start_mm, slab_len_mm)
+                    outer_cut = _solid_clean(slab.cut(tool))
+                    feature_tools[nid] = ("cut", [outer_cut])
+                    active_solid = _solid_clean(active_solid.cut(outer_cut))
+                else:
+                    feature_tools[nid] = ("cut", ext_tools)
+                    active_solid = _solid_clean(active_solid.cut(tool))
                 bodies[nid] = active_solid
 
         elif ntype == "revolve":
@@ -3429,9 +3713,15 @@ def _try_build_parametric_bent_pipe(doc: Any, graph: dict[str, Any]) -> tuple[st
 
 
 def _try_build_parametric_assembly(
-    doc: Any, graph: dict[str, Any], pkg_root: Path
+    doc: Any,
+    graph: dict[str, Any],
+    pkg_root: Path,
+    *,
+    failed_components: list[dict[str, Any]] | None = None,
+    part_cache: dict[str, tuple[Part.Shape, list[dict[str, Any]]]] | None = None,
+    apply_sketch_intent: bool = True,
 ) -> tuple[list[str], list[dict[str, Any]]] | None:
-    """Build parametric assembly with spreadsheet-driven distance mate (Pilot #3)."""
+    """Build parametric assembly with spreadsheet-driven distance mate (Pilot #3) + FC-4 isolation."""
     nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
     comps = [n for n in nodes if n.get("type") == "component"]
     mates = [n for n in nodes if n.get("type") == "mate"]
@@ -3445,30 +3735,69 @@ def _try_build_parametric_assembly(
                 if s.get("component"):
                     locked.add(str(s["component"]))
 
-    # Pre-check all component references are single-level parts (leave doc untouched for nested subassemblies)
-    comp_specs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    # Pre-check: if any existing component is a nested subassembly, fall through to
+    # _collect_assembly_leaves (which supports recursive subassemblies + FC-4 isolation).
     for c in comps:
         src_rel = str((c.get("source") or {}).get("path", ""))
+        if not src_rel:
+            continue
         src_path = (pkg_root / src_rel).resolve()
         if not src_path.is_file():
-            return None
-        sub_graph = json.loads(src_path.read_text(encoding="utf-8-sig"))
-        if sub_graph.get("document_type") == "assembly" or any(
-            isinstance(n, dict) and n.get("type") == "component" for n in sub_graph.get("nodes", [])
+            continue
+        try:
+            sub_graph = json.loads(src_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if isinstance(sub_graph, dict) and (
+            sub_graph.get("document_type") == "assembly"
+            or any(isinstance(n, dict) and n.get("type") == "component" for n in sub_graph.get("nodes", []))
         ):
             return None
-        comp_specs.append((c, sub_graph))
 
+    cache = part_cache if part_cache is not None else {}
     notes: list[dict[str, Any]] = []
     comp_objs: dict[str, Any] = {}
-    for c, sub_graph in comp_specs:
+    for c in comps:
         cid = str(c["id"])
-        sub_shape, _ = _compile_part_shape(sub_graph)
-        obj = doc.addObject("Part::Feature", cid)
-        obj.Shape = sub_shape
-        mat = _matrix_from_transform(c.get("transform"), str(c.get("rotation_order", "row_major")))
-        obj.Placement = App.Placement(mat)
-        comp_objs[cid] = obj
+        src_rel = str((c.get("source") or {}).get("path", ""))
+        try:
+            if not src_rel:
+                raise ValueError(f"component {cid!r} missing source.path")
+            src_path = (pkg_root / src_rel).resolve()
+            if not src_path.is_file():
+                if failed_components is None:
+                    return None
+                raise FileNotFoundError(f"Component source not found: {src_rel}")
+            sub_graph = json.loads(src_path.read_text(encoding="utf-8-sig"))
+            cache_key = str(src_path)
+            if cache_key in cache:
+                sub_shape, part_notes = cache[cache_key]
+            else:
+                _assert_no_unsupported_extrude_submodes(sub_graph)
+                sub_shape, part_notes = _compile_part_shape(
+                    sub_graph,
+                    doc=doc,
+                    apply_sketch_intent=apply_sketch_intent,
+                )
+                cache[cache_key] = (sub_shape, part_notes)
+            obj = doc.addObject("Part::Feature", cid)
+            obj.Shape = sub_shape.copy()
+            mat = _matrix_from_transform(c.get("transform"), str(c.get("rotation_order", "row_major")))
+            obj.Placement = App.Placement(mat)
+            comp_objs[cid] = obj
+            notes.extend(part_notes)
+        except Exception as exc:
+            if failed_components is None:
+                raise
+            failed_components.append({
+                "component_id": cid,
+                "source_path": src_rel,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            continue
+
+    if not comp_objs:
+        return ([], notes) if failed_components else None
 
     sheet = doc.addObject("Spreadsheet::Sheet", "MateParams")
     row = 0
@@ -3477,6 +3806,8 @@ def _try_build_parametric_assembly(
         if len(sides) != 2:
             continue
         c_names = [str(s.get("component", "")) for s in sides]
+        if any(cn not in comp_objs for cn in c_names):
+            continue
         driven = next((cn for cn in c_names if cn not in locked and cn in comp_objs), None)
         if driven is None:
             continue
@@ -3519,7 +3850,7 @@ def _try_build_parametric_assembly(
             "axis": axis_name,
         })
 
-    if row == 0:
+    if row == 0 and not failed_components:
         return None
     doc.recompute()
 
@@ -7923,15 +8254,37 @@ def _assert_no_unsupported_extrude_submodes(graph: dict[str, Any]) -> None:
         if ntype not in ("extrude", "surface_extrude"):
             continue
         nid = node.get("id")
-        if node.get("flip_side_to_cut") is True:
-            raise RuntimeError(f"CROSSCAD_GAP_REJECTED: {ntype} {nid!r} flip_side_to_cut=true is unsupported")
-        if isinstance(node.get("region_anchors"), list) and len(node["region_anchors"]) > 0:
-            raise RuntimeError(f"CROSSCAD_GAP_REJECTED: {ntype} {nid!r} region_anchors is unsupported")
-        _da = node.get("draft_angle")
-        if isinstance(_da, (int, float)) and not isinstance(_da, bool) and abs(float(_da)) > 1e-12:
-            raise RuntimeError(f"CROSSCAD_GAP_REJECTED: {ntype} {nid!r} draft_angle={_da} is unsupported")
         if node.get("thin") is True:
             raise RuntimeError(f"CROSSCAD_GAP_REJECTED: {ntype} {nid!r} thin=true is unsupported")
+        if ntype == "surface_extrude":
+            if node.get("flip_side_to_cut") is True:
+                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: surface_extrude {nid!r} flip_side_to_cut=true is unsupported")
+            if isinstance(node.get("region_anchors"), list) and len(node["region_anchors"]) > 0:
+                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: surface_extrude {nid!r} region_anchors is unsupported")
+            _da = node.get("draft_angle")
+            if isinstance(_da, (int, float)) and not isinstance(_da, bool) and abs(float(_da)) > 1e-12:
+                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: surface_extrude {nid!r} draft_angle={_da} is unsupported")
+        else:
+            _da = node.get("draft_angle")
+            if isinstance(_da, (int, float)) and not isinstance(_da, bool) and abs(float(_da)) > 1e-12:
+                if not isinstance(node.get("draft_outward"), bool):
+                    raise RuntimeError(
+                        f"CROSSCAD_GAP_REJECTED: extrude {nid!r} draft_angle={_da} requires explicit boolean draft_outward"
+                    )
+
+
+def _has_advanced_extrude(graph: dict[str, Any]) -> bool:
+    for node in graph.get("nodes") or []:
+        if not isinstance(node, dict) or node.get("type") != "extrude":
+            continue
+        if node.get("flip_side_to_cut") is True:
+            return True
+        if isinstance(node.get("region_anchors"), list) and len(node["region_anchors"]) > 0:
+            return True
+        _da = node.get("draft_angle")
+        if isinstance(_da, (int, float)) and not isinstance(_da, bool) and abs(float(_da)) > 1e-12:
+            return True
+    return False
 
 
 def run_job(job_path: str) -> None:
@@ -7970,11 +8323,34 @@ def run_job(job_path: str) -> None:
         parametric_mode = "brep"
         design_intent_metrics: dict[str, Any] | None = None
         if is_asm:
-            asm_built = _try_build_parametric_assembly(doc, graph, pkg_root)
+            asm_built = _try_build_parametric_assembly(
+                doc,
+                graph,
+                pkg_root,
+                failed_components=failed_components,
+                part_cache={},
+                apply_sketch_intent=apply_sketch_intent,
+            )
             if asm_built is not None:
                 object_names, metadata_notes = asm_built
                 succeeded_components = list(object_names)
                 parametric_mode = "assembly"
+                if failed_components and not object_names:
+                    payload = {
+                        "ok": False,
+                        "status": "assembly_partial_failure",
+                        "error_code": "ASSEMBLY_COMPONENT_FAILED",
+                        "verify_mode": None,
+                        "document_type": "assembly",
+                        "failed_components": failed_components,
+                        "succeeded_components": [],
+                        "component_count": 0,
+                        "metadata_notes": metadata_notes,
+                        "freecad_version": ".".join(App.Version()[:3]),
+                        "occt_version": Part.OCC_VERSION,
+                    }
+                    out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    return
             else:
                 leaves: list[tuple[str, Part.Shape]] = []
                 asm_intent_collector: list[dict[str, Any]] = []
@@ -8015,40 +8391,45 @@ def run_job(job_path: str) -> None:
                     object_names.append(obj.Name)
                     succeeded_components.append(label)
         else:
-            intent_built = _try_build_parametric_sketch_intent_part(
-                doc, graph, apply_sketch_intent=apply_sketch_intent
+            advanced_ext = _has_advanced_extrude(graph)
+            intent_built = (
+                None
+                if advanced_ext
+                else _try_build_parametric_sketch_intent_part(
+                    doc, graph, apply_sketch_intent=apply_sketch_intent
+                )
             )
             if intent_built is not None:
                 res_name, metadata_notes, design_intent_metrics = intent_built
                 object_names.append(res_name)
                 parametric_mode = doc.Meta.get("crosscad_parametric_mode", "sketch_intent_partdesign")
             else:
-                built = _try_build_parametric_partdesign(doc, graph)
-                if built is None:
+                built = None if advanced_ext else _try_build_parametric_partdesign(doc, graph)
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_mounting_plate(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_bent_pipe(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_assoc_sweep(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_revolved_shaft(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_bolt_circle_flange(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_hole_plate_fillet(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_shelled_rib_bracket(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_diag_rib_bracket(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_drafted_housing(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_slotted_mount(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_planar_sheet(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_surface_extrude(doc, graph)
-                if built is None:
+                if built is None and not advanced_ext:
                     built = _try_build_parametric_surface_offset(doc, graph)
                 if built is not None:
                     res_name, metadata_notes = built

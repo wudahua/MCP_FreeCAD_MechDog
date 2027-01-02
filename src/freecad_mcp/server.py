@@ -1225,7 +1225,61 @@ def freecad_execute_ir(
             tier=tier,
         )
     else:
-        graph = ir_json if isinstance(ir_json, dict) else json.loads(ir_json or "{}")
+        if isinstance(ir_json, str):
+            raw_text = ir_json.strip()
+            try:
+                graph = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                looks_like_path = (
+                    raw_text.lower().endswith(".json")
+                    or (
+                        not raw_text.startswith(("{", "["))
+                        and ("\\" in raw_text or "/" in raw_text)
+                    )
+                    or (
+                        len(raw_text) < 260
+                        and "\n" not in raw_text
+                        and not raw_text.startswith(("{", "["))
+                        and Path(raw_text).is_file()
+                    )
+                )
+                if looks_like_path:
+                    return ErrorResponse([
+                        TextContent(
+                            type="text",
+                            text=json.dumps({
+                                "ok": False,
+                                "code": "IR_INVALID_INPUT",
+                                "message": (
+                                    "ir_json expects a JSON object or inline JSON string, "
+                                    "not a file path; pass ir_file=<path> instead."
+                                ),
+                            }),
+                        )
+                    ])
+                return ErrorResponse([
+                    TextContent(
+                        type="text",
+                        text=json.dumps({
+                            "ok": False,
+                            "code": "IR_INVALID_JSON",
+                            "message": f"Invalid JSON passed to ir_json: {exc}",
+                        }),
+                    )
+                ])
+        else:
+            graph = ir_json
+        if not isinstance(graph, dict):
+            return ErrorResponse([
+                TextContent(
+                    type="text",
+                    text=json.dumps({
+                        "ok": False,
+                        "code": "IR_INVALID_INPUT",
+                        "message": "ir_json must decode to a JSON object representing a CrossCAD-IR graph.",
+                    }),
+                )
+            ])
         res = compile_ir_graph(
             graph,
             target,

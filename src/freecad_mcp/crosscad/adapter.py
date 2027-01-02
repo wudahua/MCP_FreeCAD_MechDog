@@ -39,6 +39,50 @@ DATUM_NORMALS: dict[str, tuple[float, float, float]] = {
 }
 
 _TRIVIAL_CONTINUITIES: frozenset[str] = frozenset({"", "none", "g0", "free"})
+_ADVISORY_WARNING_CODES: frozenset[str] = frozenset({
+    "CROSSCAD_OFFSET_FACE_FLIPPED_FRAME_KEPT",
+    "CROSSCAD_FLIPPED_FRAME_REVERSED_ALIGNED",
+    "OVERLAPPING_CONTOURS_EVEN_ODD_ADVISORY",
+    "ARC_MAJOR_SWEEP",
+})
+
+
+def _build_warning_details(
+    rep_warnings: list[Any],
+    adapter_warnings: list[str],
+) -> list[dict[str, Any]]:
+    details: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    for w in rep_warnings:
+        if isinstance(w, dict):
+            code = str(w.get("code") or "")
+            if not code:
+                continue
+            seen_codes.add(code)
+            advisory = code in _ADVISORY_WARNING_CODES
+            entry: dict[str, Any] = {
+                "code": code,
+                "severity": "info" if advisory else "warning",
+                "handled": advisory,
+                "message": str(w.get("message") or ""),
+            }
+            if w.get("path") is not None:
+                entry["path"] = w.get("path")
+            if w.get("node_id") is not None:
+                entry["node_id"] = w.get("node_id")
+            details.append(entry)
+    for code in adapter_warnings:
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        advisory = code in _ADVISORY_WARNING_CODES
+        details.append({
+            "code": code,
+            "severity": "info" if advisory else "warning",
+            "handled": advisory,
+            "message": "",
+        })
+    return details
 
 
 def _cross(
@@ -189,34 +233,14 @@ def _check_extrude_submodes(
     nid: Any,
     ntype: str,
 ) -> list[dict[str, Any]]:
-    """Fail-closed guard for uncalibrated/unsupported extrude submodes (Phase 8.5)."""
+    """Fail-closed guard for uncalibrated/unsupported extrude submodes (Phase 8.5 + v0.6.4)."""
     gaps: list[dict[str, Any]] = []
     if node.get("flip_side_to_cut") is True:
         gaps.append({
             "code": "GAP_UNSUPPORTED_SUBMODE",
             "path": f"{path}.flip_side_to_cut",
             "node_id": nid,
-            "message": f"{ntype} flip_side_to_cut=true is not supported by FreeCAD L3; failing closed.",
-        })
-    region_anchors = node.get("region_anchors")
-    if isinstance(region_anchors, list) and len(region_anchors) > 0:
-        gaps.append({
-            "code": "GAP_UNSUPPORTED_SUBMODE",
-            "path": f"{path}.region_anchors",
-            "node_id": nid,
-            "message": f"{ntype} region_anchors (multi-contour region selection) is not supported by FreeCAD L3; failing closed.",
-        })
-    draft_angle = node.get("draft_angle")
-    if (
-        isinstance(draft_angle, (int, float))
-        and not isinstance(draft_angle, bool)
-        and abs(float(draft_angle)) > 1e-12
-    ):
-        gaps.append({
-            "code": "GAP_UNSUPPORTED_SUBMODE",
-            "path": f"{path}.draft_angle",
-            "node_id": nid,
-            "message": f"{ntype} non-zero draft_angle={draft_angle} is not calibrated in FreeCAD L3; failing closed.",
+            "message": f"{ntype} flip_side_to_cut=true is not yet calibrated in Layer 1 Core/Ext; failing closed.",
         })
     if node.get("thin") is True:
         gaps.append({
@@ -225,6 +249,35 @@ def _check_extrude_submodes(
             "node_id": nid,
             "message": f"{ntype} thin=true (thin-feature extrude) is not supported by FreeCAD L3; failing closed.",
         })
+    region_anchors = node.get("region_anchors")
+    if isinstance(region_anchors, list) and len(region_anchors) > 0:
+        if ntype == "surface_extrude":
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": f"{path}.region_anchors",
+                "node_id": nid,
+                "message": "surface_extrude region_anchors is not supported by FreeCAD L3; failing closed.",
+            })
+    draft_angle = node.get("draft_angle")
+    if (
+        isinstance(draft_angle, (int, float))
+        and not isinstance(draft_angle, bool)
+        and abs(float(draft_angle)) > 1e-12
+    ):
+        if ntype == "surface_extrude":
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": f"{path}.draft_angle",
+                "node_id": nid,
+                "message": f"surface_extrude non-zero draft_angle={draft_angle} is not supported by FreeCAD L3; failing closed.",
+            })
+        elif not isinstance(node.get("draft_outward"), bool):
+            gaps.append({
+                "code": "GAP_EXT_PRECONDITION_FAILED",
+                "path": f"{path}.draft_outward",
+                "node_id": nid,
+                "message": f"extrude non-zero draft_angle={draft_angle} requires explicit boolean 'draft_outward'.",
+            })
     return gaps
 
 
@@ -351,6 +404,17 @@ def _plan_node(
         }
         if isinstance(node.get("depth"), (int, float)):
             step["depth_mm"] = _m_to_mm(node["depth"])
+        draft_angle = node.get("draft_angle")
+        if (
+            isinstance(draft_angle, (int, float))
+            and not isinstance(draft_angle, bool)
+            and abs(float(draft_angle)) > 1e-12
+        ):
+            step["draft_angle_deg"] = round(math.degrees(float(draft_angle)), 6)
+            step["draft_outward"] = bool(node.get("draft_outward", False))
+        region_anchors = node.get("region_anchors")
+        if isinstance(region_anchors, list) and len(region_anchors) > 0:
+            step["region_anchors_count"] = len(region_anchors)
         return step, gaps, warnings
 
     if ntype == "box":
@@ -476,6 +540,17 @@ def _plan_node(
         }
         if isinstance(node.get("depth"), (int, float)):
             step["depth_mm"] = _m_to_mm(node["depth"])
+        draft_angle = node.get("draft_angle")
+        if (
+            isinstance(draft_angle, (int, float))
+            and not isinstance(draft_angle, bool)
+            and abs(float(draft_angle)) > 1e-12
+        ):
+            step["draft_angle_deg"] = round(math.degrees(float(draft_angle)), 6)
+            step["draft_outward"] = bool(node.get("draft_outward", False))
+        region_anchors = node.get("region_anchors")
+        if isinstance(region_anchors, list) and len(region_anchors) > 0:
+            step["region_anchors_count"] = len(region_anchors)
         return step, gaps, warnings
 
     if ntype == "knit_surface":
@@ -564,6 +639,7 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
         "codes": codes,
         "gaps": gaps,
         "warnings": warnings,
+        "warning_details": _build_warning_details(rep.warnings, warnings),
         "native_called": False,
     }
     if lv == "L1" or not accepted:
@@ -604,6 +680,7 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
 
     base["gaps"] = gaps
     base["warnings"] = warnings
+    base["warning_details"] = _build_warning_details(rep.warnings, warnings)
     base["plan_steps"] = plan_steps
     base["compiled"] = accepted and len(gaps) == 0
     return base
