@@ -6,10 +6,13 @@ FreeCAD / Part / Sketcher modules (no dependency on host ``crosscad_ir``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -405,6 +408,30 @@ def _save_doc_no_bak(doc: Any, out_fcstd: str) -> None:
         raise
 
 
+def _edge_adjacent_outward_normals(solid: Part.Shape, edge: Part.Edge) -> list[tuple[float, float, float]]:
+    """Return outward unit normals of faces in ``solid`` adjacent to ``edge``."""
+    normals: list[tuple[float, float, float]] = []
+    try:
+        u0, u1 = edge.ParameterRange
+        mp = edge.valueAt(0.5 * (u0 + u1))
+    except Exception:
+        return normals
+    for f in solid.Faces:
+        try:
+            if not any(fe.isSame(edge) for fe in f.Edges):
+                continue
+            u, v = f.Surface.parameter(mp)
+            n = f.normalAt(u, v)
+            if getattr(f, "Orientation", "Forward") == "Reversed":
+                n = App.Vector(-n.x, -n.y, -n.z)
+            ln = math.sqrt(float(n.x) ** 2 + float(n.y) ** 2 + float(n.z) ** 2)
+            if ln > 1e-12:
+                normals.append((float(n.x) / ln, float(n.y) / ln, float(n.z) / ln))
+        except Exception:
+            continue
+    return normals
+
+
 def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.Edge]:
     matched: list[Part.Edge] = []
     for anchor in anchors:
@@ -418,6 +445,24 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
         want_dir = anchor.get("dir") if isinstance(anchor.get("dir"), list) and len(anchor["dir"]) == 3 else None
         raw_len = anchor.get("length")
         want_len_mm = float(raw_len) * M_TO_MM if isinstance(raw_len, (int, float)) and not isinstance(raw_len, bool) and float(raw_len) > 0.0 else None
+        raw_adj_normals = anchor.get("adjacent_normals")
+        want_adj_normals: list[tuple[float, float, float]] = []
+        if isinstance(raw_adj_normals, list):
+            for rn in raw_adj_normals:
+                if isinstance(rn, list) and len(rn) == 3:
+                    want_adj_normals.append(_v_norm((float(rn[0]), float(rn[1]), float(rn[2]))))
+        want_full_loop = anchor.get("full_loop") is True
+
+        def _adj_normals_match(edge_obj: Part.Edge) -> bool:
+            if not want_adj_normals:
+                return True
+            got_normals = _edge_adjacent_outward_normals(solid, edge_obj)
+            if not got_normals:
+                return False
+            for wn in want_adj_normals:
+                if not any(_v_dot(an, wn) >= 0.92 for an in got_normals):
+                    return False
+            return True
 
         best_edge: Part.Edge | None = None
         best_dist = float("inf")
@@ -440,6 +485,8 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
             if want_len_mm is not None:
                 if abs(float(edge.Length) - want_len_mm) > max(0.05, 2e-3 * want_len_mm):
                     continue
+            if not _adj_normals_match(edge):
+                continue
             dist = vtx.distToShape(edge)[0]
             if dist < best_dist:
                 best_dist = dist
@@ -447,7 +494,45 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
 
         if best_edge is None or best_dist > 2.0:
             raise ValueError(f"Edge anchor failed to match within 2.0 mm (best_dist={best_dist:.4f}): {anchor}")
-        matched.append(best_edge)
+
+        if want_full_loop and not best_edge.isClosed():
+            loop_edges: list[Part.Edge] = [best_edge]
+            queue: list[Part.Edge] = [best_edge]
+            base_kind = _edge_kind(best_edge)
+            base_r = float(best_edge.Curve.Radius) if base_kind == "circle" else None
+            while queue:
+                cur = queue.pop(0)
+                cur_verts = list(cur.Vertexes)
+                for cand in solid.Edges:
+                    if any(cand.isSame(prev) for prev in loop_edges):
+                        continue
+                    cand_kind = _edge_kind(cand)
+                    if base_kind == "circle" and (cand_kind != "circle" or abs(float(cand.Curve.Radius) - float(base_r)) > 0.5):
+                        continue
+                    shared_pt: App.Vector | None = None
+                    for v1 in cur_verts:
+                        for v2 in cand.Vertexes:
+                            if v1.Point.distanceToPoint(v2.Point) <= 1e-3:
+                                shared_pt = v1.Point
+                                break
+                        if shared_pt is not None:
+                            break
+                    if shared_pt is None:
+                        continue
+                    t1 = _edge_tangent_at_vertex(cur, shared_pt)
+                    t2 = _edge_tangent_at_vertex(cand, shared_pt)
+                    if t1 is None or t2 is None or abs(_v_dot(t1, t2)) < 0.98:
+                        continue
+                    if not _adj_normals_match(cand):
+                        continue
+                    loop_edges.append(cand)
+                    queue.append(cand)
+            for le in loop_edges:
+                if not any(le.isSame(prev) for prev in matched):
+                    matched.append(le)
+        else:
+            if not any(best_edge.isSame(prev) for prev in matched):
+                matched.append(best_edge)
     return matched
 
 
@@ -1503,7 +1588,12 @@ def _build_constrained_sketch_object(
     budget_exceeded = False
     degenerate_fallback = False
 
+    vs_cache: dict[tuple[str, str], int] = {}
+    vs_aux_added = 0
+
     def _resolve_ref(ref_obj: dict[str, Any]) -> tuple[int, int, str, bool] | None:
+        if isinstance(ref_obj.get("virtual_sharp"), dict):
+            return None
         eid = str(ref_obj.get("eid") or "")
         role = str(ref_obj.get("point", "whole"))
         if eid == "@origin":
@@ -1521,6 +1611,67 @@ def _build_constrained_sketch_object(
             return (gid, 1 if rev_ep else 2, gkind, rev_ep)
         return None  # Unsupported role (e.g. *_tangent, mid) — never approximate!
 
+    def _resolve_refs_with_vs(
+        raw_r: list[dict[str, Any]],
+    ) -> tuple[list[tuple[int, int, str, bool] | None], list[int], list[Any], list[tuple[tuple[str, str], int]]]:
+        resolved: list[tuple[int, int, str, bool] | None] = []
+        new_pt_gids: list[int] = []
+        aux_c_objs: list[Any] = []
+        new_cache_entries: list[tuple[tuple[str, str], int]] = []
+        for rr in raw_r:
+            vs = rr.get("virtual_sharp")
+            if isinstance(vs, dict):
+                e1 = str(vs.get("eid1") or "")
+                e2 = str(vs.get("eid2") or "")
+                if not e1 or not e2 or e1 == e2 or e1 not in eid_map or e2 not in eid_map:
+                    resolved.append(None)
+                    continue
+                g1, k1, _, _ = eid_map[e1]
+                g2, k2, _, _ = eid_map[e2]
+                if k1 != "line" or k2 != "line":
+                    resolved.append(None)
+                    continue
+                key = (e1, e2) if e1 < e2 else (e2, e1)
+                if key in vs_cache:
+                    resolved.append((vs_cache[key], 1, "point", False))
+                    continue
+                l1 = sk.Geometry[g1]
+                l2 = sk.Geometry[g2]
+                x1, y1 = float(l1.StartPoint.x), float(l1.StartPoint.y)
+                x2, y2 = float(l1.EndPoint.x), float(l1.EndPoint.y)
+                x3, y3 = float(l2.StartPoint.x), float(l2.StartPoint.y)
+                x4, y4 = float(l2.EndPoint.x), float(l2.EndPoint.y)
+                dx1, dy1 = x2 - x1, y2 - y1
+                dx2, dy2 = x4 - x3, y4 - y3
+                len1 = math.hypot(dx1, dy1)
+                len2 = math.hypot(dx2, dy2)
+                if len1 <= 1e-9 or len2 <= 1e-9:
+                    resolved.append(None)
+                    continue
+                denom = dx1 * dy2 - dy1 * dx2
+                if abs(denom) / (len1 * len2) <= 1e-4:
+                    resolved.append(None)
+                    continue
+                t = ((x3 - x1) * dy2 - (y3 - y1) * dx2) / denom
+                xv = x1 + t * dx1
+                yv = y1 + t * dy1
+                pt_gid = sk.addGeometry(Part.Point(App.Vector(xv, yv, 0.0)), True)
+                new_pt_gids.append(pt_gid)
+                aux_c_objs.append(Sketcher.Constraint("PointOnObject", pt_gid, 1, g1))
+                aux_c_objs.append(Sketcher.Constraint("PointOnObject", pt_gid, 1, g2))
+                new_cache_entries.append((key, pt_gid))
+                resolved.append((pt_gid, 1, "point", False))
+            else:
+                resolved.append(_resolve_ref(rr))
+        return resolved, new_pt_gids, aux_c_objs, new_cache_entries
+
+    def _cleanup_new_vs_points(new_pt_gids: list[int]) -> None:
+        for gid in sorted(new_pt_gids, reverse=True):
+            try:
+                sk.delGeometry(gid)
+            except Exception:
+                pass
+
     def _raw_item_refs(item: dict[str, Any], is_constraint: bool) -> list[dict[str, Any]]:
         if isinstance(item.get("refs"), list) and item["refs"]:
             return [r for r in item["refs"] if isinstance(r, dict)]
@@ -1535,11 +1686,15 @@ def _build_constrained_sketch_object(
         c_objs: list[Any],
         *,
         rename_to: str | None = None,
+        new_pt_gids: list[int] | None = None,
     ) -> bool:
         nonlocal budget_exceeded
+        pts_to_drop = list(new_pt_gids or [])
         if not c_objs or budget_exceeded:
+            _cleanup_new_vs_points(pts_to_drop)
             return False
         if (time.monotonic() - intent_t0) > budget_s:
+            _cleanup_new_vs_points(pts_to_drop)
             budget_exceeded = True
             return False
         saved_geoms = [g.copy() for g in sk.Geometry]
@@ -1563,14 +1718,22 @@ def _build_constrained_sketch_object(
             if has_bad or disp > _ROLLBACK_DISP_MM:
                 for idx_del in sorted(added, reverse=True):
                     sk.delConstraint(idx_del)
-                sk.Geometry = saved_geoms
+                if pts_to_drop:
+                    _cleanup_new_vs_points(pts_to_drop)
+                    base_n = len(constr_flags)
+                    for i in range(base_n):
+                        sk.Geometry = saved_geoms[:base_n]
+                        break
+                    sk.Geometry = saved_geoms[: len(constr_flags)]
+                else:
+                    sk.Geometry = saved_geoms
                 for i, fl in enumerate(constr_flags):
                     sk.setConstruction(i, fl)
                 if (not radii_ok) or dt_step > step_slow_s or (time.monotonic() - intent_t0) > budget_s:
                     budget_exceeded = True
                 return False
-            if rename_to and len(added) == 1:
-                sk.renameConstraint(added[0], rename_to)
+            if rename_to and added:
+                sk.renameConstraint(added[-1], rename_to)
             if dt_step > step_slow_s or (time.monotonic() - intent_t0) > budget_s:
                 budget_exceeded = True
             return True
@@ -1581,8 +1744,10 @@ def _build_constrained_sketch_object(
                     sk.delConstraint(idx_del)
                 except Exception:
                     pass
+            if pts_to_drop:
+                _cleanup_new_vs_points(pts_to_drop)
             try:
-                sk.Geometry = saved_geoms
+                sk.Geometry = saved_geoms[: len(constr_flags)] if pts_to_drop else saved_geoms
                 for i, fl in enumerate(constr_flags):
                     sk.setConstruction(i, fl)
             except Exception:
@@ -1759,7 +1924,7 @@ def _build_constrained_sketch_object(
                 d_rolled_back += 1
                 continue
             raw_r = _raw_item_refs(dim, False)
-            res = [_resolve_ref(rr) for rr in raw_r]
+            res, new_pt_gids, aux_c_objs, new_cache_entries = _resolve_refs_with_vs(raw_r)
             raw_name = str(dim.get("name") or dim.get("id") or f"dim_{didx}")
             sname = _sanitize_dim_constraint_name(raw_name, didx)
             while sname in used_dim_names:
@@ -1768,39 +1933,28 @@ def _build_constrained_sketch_object(
             rename_key = f"{sk.Name}__{sname}"
             ok_d = False
 
+            def _apply_dim(target_c: list[Any]) -> bool:
+                return _try_apply_atomic(
+                    aux_c_objs + target_c,
+                    rename_to=rename_key,
+                    new_pt_gids=new_pt_gids,
+                )
+
             if all(r is not None for r in res):
                 if dtype == "radius" and len(res) == 1 and res[0][2] in ("circle", "arc"):
-                    ok_d = _try_apply_atomic(
-                        [Sketcher.Constraint("Radius", res[0][0], raw_val * M_TO_MM)],
-                        rename_to=rename_key,
-                    )
+                    ok_d = _apply_dim([Sketcher.Constraint("Radius", res[0][0], raw_val * M_TO_MM)])
                 elif dtype == "diameter" and len(res) == 1 and res[0][2] in ("circle", "arc"):
-                    ok_d = _try_apply_atomic(
-                        [Sketcher.Constraint("Diameter", res[0][0], raw_val * M_TO_MM)],
-                        rename_to=rename_key,
-                    )
+                    ok_d = _apply_dim([Sketcher.Constraint("Diameter", res[0][0], raw_val * M_TO_MM)])
                 elif dtype == "length" and len(res) == 1 and res[0][2] == "line":
-                    ok_d = _try_apply_atomic(
-                        [Sketcher.Constraint("Distance", res[0][0], 1, res[0][0], 2, raw_val * M_TO_MM)],
-                        rename_to=rename_key,
-                    )
+                    ok_d = _apply_dim([Sketcher.Constraint("Distance", res[0][0], 1, res[0][0], 2, raw_val * M_TO_MM)])
                 elif dtype == "distance" and len(res) == 2:
                     r0, r1 = res[0], res[1]
                     if r0[1] != 0 and r1[1] != 0:
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)])
                     elif r0[1] != 0 and r1[2] == "line":
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)])
                     elif r1[1] != 0 and r0[2] == "line":
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)])
                 elif dtype in ("horizontal_distance", "vertical_distance") and len(res) == 2:
                     fc_t = "DistanceX" if dtype == "horizontal_distance" else "DistanceY"
                     r0, r1 = res[0], res[1]
@@ -1810,27 +1964,15 @@ def _build_constrained_sketch_object(
                         delta = (pt1.x - pt0.x) if dtype == "horizontal_distance" else (pt1.y - pt0.y)
                         if delta < 0.0:
                             r0, r1 = r1, r0
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint(fc_t, r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint(fc_t, r0[0], r0[1], r1[0], r1[1], raw_val * M_TO_MM)])
                 elif dtype == "line_distance" and len(res) == 2:
                     r0, r1 = res[0], res[1]
                     if r0[2] == "line" and r1[2] == "line":
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r0[0], 1, r1[0], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r0[0], 1, r1[0], raw_val * M_TO_MM)])
                     elif r0[1] != 0 and r1[2] == "line":
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r0[0], r0[1], r1[0], raw_val * M_TO_MM)])
                     elif r1[1] != 0 and r0[2] == "line":
-                        ok_d = _try_apply_atomic(
-                            [Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)],
-                            rename_to=rename_key,
-                        )
+                        ok_d = _apply_dim([Sketcher.Constraint("Distance", r1[0], r1[1], r0[0], raw_val * M_TO_MM)])
                 elif dtype == "angle" and len(res) == 2 and res[0][2] == "line" and res[1][2] == "line":
                     g1, g2 = res[0][0], res[1][0]
                     for cand in (
@@ -1839,16 +1981,25 @@ def _build_constrained_sketch_object(
                         Sketcher.Constraint("Angle", g1, 2, g2, 1, raw_val),
                         Sketcher.Constraint("Angle", g1, 1, g2, 2, raw_val),
                     ):
-                        if _try_apply_atomic([cand], rename_to=rename_key):
+                        if _apply_dim([cand]):
                             ok_d = True
                             break
+                if not ok_d and new_pt_gids:
+                    _cleanup_new_vs_points(new_pt_gids)
+            elif new_pt_gids:
+                _cleanup_new_vs_points(new_pt_gids)
 
             if ok_d:
+                if new_pt_gids:
+                    for key_c, pg_c in new_cache_entries:
+                        vs_cache[key_c] = pg_c
+                    constr_flags.extend([True] * len(new_pt_gids))
+                    vs_aux_added += 3 * len(new_pt_gids)
                 d_retained += 1
             else:
                 d_rolled_back += 1
 
-    auxiliary_added = 0
+    auxiliary_added = vs_aux_added
     if apply_intent and (in_constrs or in_dims) and not budget_exceeded:
         # Topological vertex-weld Coincident for adjacent non-construction loop endpoints
         # that lack explicit shared-vertex constraints in the IR. Counted strictly in
@@ -1918,9 +2069,14 @@ def _build_constrained_sketch_object(
                     sk.delConstraint(idx_del)
                 except Exception:
                     pass
+            for gid_del in range(len(sk.Geometry) - 1, len(initial_geoms) - 1, -1):
+                try:
+                    sk.delGeometry(gid_del)
+                except Exception:
+                    pass
             sk.Geometry = initial_geoms
-            for i, fl in enumerate(constr_flags):
-                sk.setConstruction(i, fl)
+            for i in range(len(initial_geoms)):
+                sk.setConstruction(i, constr_flags[i])
             c_rolled_back += c_retained
             c_retained = 0
             d_rolled_back += d_retained
@@ -2084,6 +2240,8 @@ def _select_faces_by_region_anchors(
     selected: list[Part.Face] = []
     for anc in region_anchors:
         p3: App.Vector | None = None
+        excl_pts_3d: list[App.Vector] = []
+        expected_area_m2: float | None = None
         if isinstance(anc, list) and len(anc) == 2:
             p3 = _local_to_world_mm(float(anc[0]), float(anc[1]), origin_mm, xdir, ydir)
         elif isinstance(anc, list) and len(anc) == 3:
@@ -2099,25 +2257,55 @@ def _select_faces_by_region_anchors(
                 raw = App.Vector(float(pt3[0]) * M_TO_MM, float(pt3[1]) * M_TO_MM, float(pt3[2]) * M_TO_MM)
                 dist = float(raw.sub(o).dot(n_vec))
                 p3 = raw.sub(n_vec * dist)
+            raw_excl = anc.get("excluded_points")
+            if isinstance(raw_excl, list):
+                for ep in raw_excl:
+                    if isinstance(ep, list) and len(ep) == 2:
+                        excl_pts_3d.append(_local_to_world_mm(float(ep[0]), float(ep[1]), origin_mm, xdir, ydir))
+                    elif isinstance(ep, list) and len(ep) == 3:
+                        eraw = App.Vector(float(ep[0]) * M_TO_MM, float(ep[1]) * M_TO_MM, float(ep[2]) * M_TO_MM)
+                        edist = float(eraw.sub(o).dot(n_vec))
+                        excl_pts_3d.append(eraw.sub(n_vec * edist))
+            raw_ea = anc.get("expected_area_m2")
+            if isinstance(raw_ea, (int, float)) and not isinstance(raw_ea, bool) and float(raw_ea) > 0.0:
+                expected_area_m2 = float(raw_ea)
         if p3 is None:
             raise RuntimeError(f"REGION_ANCHOR_NOT_FOUND: extrude {nid!r} invalid region anchor {anc!r}")
+
+        def _excludes_ok(cand_f: Part.Face) -> bool:
+            for ep3 in excl_pts_3d:
+                try:
+                    if cand_f.isInside(ep3, 1e-4, True):
+                        return False
+                except Exception:
+                    continue
+            return True
+
         hit: Part.Face | None = None
         for f in regions:
             try:
-                if f.isInside(p3, 1e-4, True):
+                if f.isInside(p3, 1e-4, True) and _excludes_ok(f):
                     hit = f
                     break
             except Exception:
                 continue
         if hit is None:
             vtx = Part.Vertex(p3)
-            best_f = min(regions, key=lambda f: float(vtx.distToShape(f)[0]))
-            if float(vtx.distToShape(best_f)[0]) <= 1e-2:
-                hit = best_f
+            allowed = [f for f in regions if _excludes_ok(f)]
+            if allowed:
+                best_f = min(allowed, key=lambda f: float(vtx.distToShape(f)[0]))
+                if float(vtx.distToShape(best_f)[0]) <= 1e-2:
+                    hit = best_f
         if hit is None:
             raise RuntimeError(
                 f"REGION_ANCHOR_NOT_FOUND: extrude {nid!r} region anchor {anc!r} did not match any bounded sketch region"
             )
+        if expected_area_m2 is not None:
+            got_area_m2 = float(hit.Area) * 1e-6
+            if abs(got_area_m2 - expected_area_m2) > max(1e-7, 1e-3 * expected_area_m2):
+                raise RuntimeError(
+                    f"REGION_ANCHOR_AREA_MISMATCH: extrude {nid!r} got area {got_area_m2:.8e} m2 != expected {expected_area_m2:.8e} m2"
+                )
         if not any(hit.isSame(prev) for prev in selected):
             selected.append(hit)
     return selected
@@ -2208,10 +2396,152 @@ def _build_extrude_slab(
     return _solid_clean(Part.Face(slab_w).extrude(vd * length_mm))
 
 
+def _offset_closed_wire_by_sign(wire: Part.Wire, dist_mm: float, outward: bool) -> Part.Wire:
+    """Offset a closed planar wire outward or inward by ``dist_mm`` using area verification."""
+    ref_area = abs(float(Part.Face(wire).Area))
+    last_exc: Exception | None = None
+    for try_delta in (dist_mm if outward else -dist_mm, -dist_mm if outward else dist_mm):
+        for join_mode in (2, 0):
+            try:
+                cand_w = wire.makeOffset2D(try_delta, join_mode, False, False, False)
+                cand_area = abs(float(Part.Face(cand_w).Area))
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if (outward and cand_area > ref_area) or ((not outward) and cand_area < ref_area):
+                return cand_w
+    raise ValueError(f"Thin extrude wire offset failed (dist={dist_mm:.4f} mm, outward={outward}): {last_exc}")
+
+
+def _build_thin_faces(
+    wires: list[Part.Wire],
+    frame: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+    thin_type: str,
+    t1_mm: float,
+    t2_mm: float,
+) -> list[Part.Face]:
+    """Build planar annular/strip faces for Profile 1.5 thin-feature extrude."""
+    if not wires:
+        raise ValueError("Thin extrude requires non-empty sketch wires")
+    _, _, _, normal = frame
+    n_vec = App.Vector(*normal)
+    out_faces: list[Part.Face] = []
+    for w in wires:
+        if w.isClosed():
+            if thin_type == "one_direction":
+                w_out = _offset_closed_wire_by_sign(w, t1_mm, outward=True)
+                cut = Part.Face(w_out).cut(Part.Face(w))
+            elif thin_type == "opposite_direction":
+                w_in = _offset_closed_wire_by_sign(w, t1_mm, outward=False)
+                cut = Part.Face(w).cut(Part.Face(w_in))
+            elif thin_type == "mid_plane":
+                half = 0.5 * t1_mm
+                w_out = _offset_closed_wire_by_sign(w, half, outward=True)
+                w_in = _offset_closed_wire_by_sign(w, half, outward=False)
+                cut = Part.Face(w_out).cut(Part.Face(w_in))
+            elif thin_type == "two_direction":
+                w_out = _offset_closed_wire_by_sign(w, t1_mm, outward=True)
+                w_in = _offset_closed_wire_by_sign(w, t2_mm, outward=False)
+                cut = Part.Face(w_out).cut(Part.Face(w_in))
+            else:
+                raise ValueError(f"Unsupported thin_type: {thin_type!r}")
+            if cut.Faces:
+                out_faces.extend(list(cut.Faces))
+        else:
+            # Open wire strip: left = +n_sk x t_curve, right = -n_sk x t_curve
+            if thin_type == "one_direction":
+                d_left, d_right = t1_mm, 0.0
+            elif thin_type == "opposite_direction":
+                d_left, d_right = 0.0, t1_mm
+            elif thin_type == "mid_plane":
+                d_left = d_right = 0.5 * t1_mm
+            elif thin_type == "two_direction":
+                d_left, d_right = t1_mm, t2_mm
+            else:
+                raise ValueError(f"Unsupported thin_type: {thin_type!r}")
+            pts = [e.discretize(Deflection=0.01) for e in w.Edges]
+            poly: list[App.Vector] = []
+            for seg in pts:
+                for p in seg:
+                    if not poly or poly[-1].distanceToPoint(p) > 1e-6:
+                        poly.append(p)
+            if len(poly) < 2:
+                continue
+            left_pts: list[App.Vector] = []
+            right_pts: list[App.Vector] = []
+            for i in range(len(poly)):
+                p_prev = poly[max(0, i - 1)]
+                p_next = poly[min(len(poly) - 1, i + 1)]
+                tang = p_next.sub(p_prev)
+                if tang.Length <= 1e-12:
+                    continue
+                tang.normalize()
+                left_n = n_vec.cross(tang)
+                left_n.normalize()
+                left_pts.append(poly[i] + left_n * d_left)
+                right_pts.append(poly[i] - left_n * d_right)
+            loop = left_pts + list(reversed(right_pts)) + [left_pts[0]]
+            out_faces.append(Part.Face(Part.makePolygon(loop)))
+    if not out_faces:
+        raise ValueError("Thin extrude produced zero planar faces")
+    return out_faces
+
+
+def _load_verified_base_brep_shape(node: dict[str, Any], package_root: Path) -> Part.Shape:
+    """Load and SHA-256 verify a Profile 1.5 ``base_brep`` STEP file safely."""
+    step_rel = str(node.get("step_file") or "")
+    expected_sha = str(node.get("step_sha256") or "").lower()
+    if not step_rel or step_rel.startswith(("/", "\\")) or ":" in step_rel or ".." in Path(step_rel.replace("\\", "/")).parts:
+        raise RuntimeError(f"BASE_BREP_PATH_ESCAPE: invalid step_file {step_rel!r}")
+    root_res = package_root.resolve()
+    step_path = (root_res / step_rel.replace("\\", "/")).resolve()
+    try:
+        step_path.relative_to(root_res)
+    except ValueError as exc:
+        raise RuntimeError(f"BASE_BREP_PATH_ESCAPE: step_file escapes package root: {step_rel!r}") from exc
+    if not step_path.is_file():
+        raise RuntimeError(f"BASE_BREP_FILE_MISSING: {step_rel!r} not found under {root_res}")
+    actual_sha = hashlib.sha256(step_path.read_bytes()).hexdigest().lower()
+    if expected_sha and actual_sha != expected_sha:
+        raise RuntimeError(
+            f"BASE_BREP_SHA256_MISMATCH: expected={expected_sha} actual={actual_sha} for {step_rel!r}"
+        )
+    shape = Part.Shape()
+    if all(ord(c) < 128 for c in str(step_path)):
+        shape.read(str(step_path))
+    else:
+        with tempfile.TemporaryDirectory(prefix="fc_step_") as td:
+            tmp_step = Path(td) / "base.step"
+            shutil.copy2(step_path, tmp_step)
+            shape.read(str(tmp_step))
+    if shape.isNull():
+        raise RuntimeError(f"BASE_BREP_INVALID: STEP {step_rel!r} produced null shape")
+    want_bodies = node.get("body_count")
+    if isinstance(want_bodies, int) and want_bodies >= 1 and len(shape.Solids) != want_bodies:
+        raise RuntimeError(
+            f"BASE_BREP_BODY_COUNT_MISMATCH: expected {want_bodies} solid(s), got {len(shape.Solids)}"
+        )
+    anchor = node.get("frame_anchor")
+    if isinstance(anchor, dict):
+        orig = anchor.get("origin") or [0.0, 0.0, 0.0]
+        xdir = anchor.get("xdir") or [1.0, 0.0, 0.0]
+        ydir = anchor.get("ydir") or [0.0, 1.0, 0.0]
+        ox, oy, oz = float(orig[0]) * M_TO_MM, float(orig[1]) * M_TO_MM, float(orig[2]) * M_TO_MM
+        vx = App.Vector(float(xdir[0]), float(xdir[1]), float(xdir[2]))
+        vy = App.Vector(float(ydir[0]), float(ydir[1]), float(ydir[2]))
+        vz = vx.cross(vy)
+        rot = App.Rotation(vx, vy, vz, "XYZ")
+        if App.Vector(ox, oy, oz).Length > 1e-6 or abs(rot.Angle) > 1e-6:
+            shape = shape.copy()
+            shape.Placement = App.Placement(App.Vector(ox, oy, oz), rot).multiply(shape.Placement)
+    return _solid_clean(shape)
+
+
 def _compile_part_shape(
     graph: dict[str, Any],
     *,
     doc: Any = None,
+    package_root: Path | None = None,
     apply_sketch_intent: bool = True,
     intent_collector: list[dict[str, Any]] | None = None,
 ) -> tuple[Part.Shape, list[dict[str, Any]]]:
@@ -2305,8 +2635,15 @@ def _compile_part_shape(
             else:
                 active_solid = _solid_clean(active_solid.fuse(tool))
 
+        elif ntype == "base_brep":
+            base_shape = _load_verified_base_brep_shape(node, package_root or Path.cwd())
+            bodies[nid] = base_shape
+            active_solid = base_shape
+
         elif ntype == "extrude":
-            if node.get("thin") is True:
+            is_v15 = str(graph.get("schema_version") or "").startswith("crosscad-ir/1.5")
+            is_thin = node.get("thin") is True
+            if is_thin and not is_v15:
                 raise RuntimeError(f"CROSSCAD_GAP_REJECTED: extrude {nid!r} thin=true is unsupported")
             _da_raw = node.get("draft_angle")
             draft_angle_rad = (
@@ -2326,7 +2663,12 @@ def _compile_part_shape(
 
             sk_id = str(node["sketch"])
             wires, frame = sketches[sk_id]
-            if has_regions:
+            if is_thin:
+                thin_type = str(node.get("thin_type") or "")
+                t1_mm = float(node.get("thin_thickness") or 0.0) * M_TO_MM
+                t2_mm = float(node.get("thin_thickness2") or 0.0) * M_TO_MM
+                faces = _build_thin_faces(wires, frame, thin_type, t1_mm, t2_mm)
+            elif has_regions:
                 faces = _select_faces_by_region_anchors(wires, frame, region_anchors, str(nid))
             else:
                 faces = _faces_from_wires(wires)
@@ -2335,92 +2677,85 @@ def _compile_part_shape(
             op = str(node.get("operation", "boss"))
             end_cond = str(node.get("end") or node.get("end_condition") or "blind")
 
+            def _extrude_one_side(
+                f_in: Part.Face,
+                dir_v: tuple[float, float, float],
+                e_cond: str,
+                d_val_m: Any,
+            ) -> tuple[Part.Shape, float, float]:
+                neg_v = (-dir_v[0], -dir_v[1], -dir_v[2])
+                if e_cond == "mid_plane":
+                    d_mm = float(d_val_m) * M_TO_MM
+                    if has_draft:
+                        half = 0.5 * d_mm
+                        t_pos = _build_tapered_single_solid(f_in, half, dir_v, draft_angle_rad, draft_outward)
+                        t_neg = _build_tapered_single_solid(f_in, half, neg_v, draft_angle_rad, draft_outward)
+                        return _solid_clean(t_pos.fuse(t_neg)), -0.5 * d_mm, d_mm
+                    shifted = f_in.copy()
+                    shifted.translate(_to_vec(_v_scale(dir_v, -0.5 * d_mm)))
+                    return _solid_clean(shifted.extrude(_to_vec(_v_scale(dir_v, d_mm)))), -0.5 * d_mm, d_mm
+                if e_cond == "through_all":
+                    span = _shape_span(active_solid) * 4.0
+                    if bool(node.get("both_sides", False)):
+                        if has_draft:
+                            half_s = 0.5 * span
+                            base_f = Part.Face(f_in.OuterWire) if len(f_in.Wires) == 1 else f_in
+                            t_pos = _build_tapered_single_solid(base_f, half_s, dir_v, draft_angle_rad, draft_outward)
+                            t_neg = _build_tapered_single_solid(base_f, half_s, neg_v, draft_angle_rad, draft_outward)
+                            return _solid_clean(t_pos.fuse(t_neg)), -half_s, span
+                        shifted = f_in.copy()
+                        shifted.translate(_to_vec(_v_scale(dir_v, -0.5 * span)))
+                        return _solid_clean(shifted.extrude(_to_vec(_v_scale(dir_v, span)))), -0.5 * span, span
+                    shifted = f_in.copy()
+                    shifted.translate(_to_vec(_v_scale(dir_v, -0.5)))
+                    if has_draft:
+                        base_f = Part.Face(shifted.OuterWire) if len(shifted.Wires) == 1 else shifted
+                        return _build_tapered_single_solid(base_f, span + 1.0, dir_v, draft_angle_rad, draft_outward), -0.5, span + 1.0
+                    return _solid_clean(shifted.extrude(_to_vec(_v_scale(dir_v, span + 1.0)))), -0.5, span + 1.0
+                if e_cond in ("up_to_next", "up_to_surface"):
+                    if isinstance(d_val_m, (int, float)) and float(d_val_m) > 0.0:
+                        d_mm = float(d_val_m) * M_TO_MM
+                    elif active_solid is not None:
+                        bb = active_solid.BoundBox
+                        d_mm = abs(dir_v[0]) * bb.XLength + abs(dir_v[1]) * bb.YLength + abs(dir_v[2]) * bb.ZLength
+                        if d_mm <= 1e-6:
+                            d_mm = _shape_span(active_solid)
+                    else:
+                        raise ValueError(f"extrude {nid!r} end={e_cond!r} requires depth or active solid")
+                    s_off = 0.0 if (has_draft or flip_side_to_cut) else -0.1
+                    s_len = d_mm if (has_draft or flip_side_to_cut) else (d_mm + 0.1)
+                    if has_draft:
+                        return _build_tapered_single_solid(f_in, d_mm, dir_v, draft_angle_rad, draft_outward), s_off, s_len
+                    if op == "cut" and not flip_side_to_cut:
+                        shifted = f_in.copy()
+                        shifted.translate(_to_vec(_v_scale(dir_v, -0.1)))
+                        return _solid_clean(shifted.extrude(_to_vec(_v_scale(dir_v, d_mm + 0.1)))), s_off, s_len
+                    return _solid_clean(f_in.extrude(_to_vec(_v_scale(dir_v, d_mm)))), s_off, s_len
+                d_mm = float(d_val_m) * M_TO_MM
+                s_off = 0.0 if (has_draft or flip_side_to_cut or node.get("end2") is not None) else -0.1
+                s_len = d_mm if (has_draft or flip_side_to_cut or node.get("end2") is not None) else (d_mm + 0.1)
+                if has_draft:
+                    return _build_tapered_single_solid(f_in, d_mm, dir_v, draft_angle_rad, draft_outward), s_off, s_len
+                if op == "cut" and not flip_side_to_cut and node.get("end2") is None:
+                    shifted = f_in.copy()
+                    shifted.translate(_to_vec(_v_scale(dir_v, -0.1)))
+                    return _solid_clean(shifted.extrude(_to_vec(_v_scale(dir_v, d_mm + 0.1)))), s_off, s_len
+                return _solid_clean(f_in.extrude(_to_vec(_v_scale(dir_v, d_mm)))), s_off, s_len
+
+            end2 = node.get("end2")
             slab_start_mm = 0.0
             slab_len_mm = 0.0
             ext_tools: list[Part.Shape] = []
             for f in faces:
-                if end_cond == "mid_plane":
-                    depth_mm = float(node["depth"]) * M_TO_MM
-                    slab_start_mm = -0.5 * depth_mm
-                    slab_len_mm = depth_mm
-                    if has_draft:
-                        half = 0.5 * depth_mm
-                        t_pos = _build_tapered_single_solid(f, half, direction, draft_angle_rad, draft_outward)
-                        t_neg = _build_tapered_single_solid(f, half, neg_direction, draft_angle_rad, draft_outward)
-                        ext_tools.append(_solid_clean(t_pos.fuse(t_neg)))
-                    else:
-                        shifted = f.copy()
-                        shifted.translate(_to_vec(_v_scale(direction, -0.5 * depth_mm)))
-                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm)))))
-                elif end_cond == "through_all":
-                    span = _shape_span(active_solid) * 4.0
-                    both_sides = bool(node.get("both_sides", False))
-                    if both_sides:
-                        slab_start_mm = -0.5 * span
-                        slab_len_mm = span
-                        if has_draft:
-                            half_span = 0.5 * span
-                            base_f = Part.Face(f.OuterWire) if len(f.Wires) == 1 else f
-                            t_pos = _build_tapered_single_solid(base_f, half_span, direction, draft_angle_rad, draft_outward)
-                            t_neg = _build_tapered_single_solid(base_f, half_span, neg_direction, draft_angle_rad, draft_outward)
-                            ext_tools.append(_solid_clean(t_pos.fuse(t_neg)))
-                        else:
-                            shifted = f.copy()
-                            shifted.translate(_to_vec(_v_scale(direction, -0.5 * span)))
-                            ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span)))))
-                    else:
-                        slab_start_mm = -0.5
-                        slab_len_mm = span + 1.0
-                        shifted = f.copy()
-                        shifted.translate(_to_vec(_v_scale(direction, -0.5)))
-                        if has_draft:
-                            ext_tools.append(
-                                _build_tapered_single_solid(
-                                    Part.Face(shifted.OuterWire) if len(shifted.Wires) == 1 else shifted,
-                                    span + 1.0,
-                                    direction,
-                                    draft_angle_rad,
-                                    draft_outward,
-                                )
-                            )
-                        else:
-                            ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0)))))
-                elif end_cond in ("up_to_next", "up_to_surface"):
-                    if isinstance(node.get("depth"), (int, float)) and float(node["depth"]) > 0.0:
-                        depth_mm = float(node["depth"]) * M_TO_MM
-                    elif active_solid is not None:
-                        bb = active_solid.BoundBox
-                        depth_mm = (
-                            abs(direction[0]) * bb.XLength
-                            + abs(direction[1]) * bb.YLength
-                            + abs(direction[2]) * bb.ZLength
-                        )
-                        if depth_mm <= 1e-6:
-                            depth_mm = _shape_span(active_solid)
-                    else:
-                        raise ValueError(f"extrude {nid!r} end={end_cond!r} requires depth or active solid")
-                    slab_start_mm = 0.0 if (has_draft or flip_side_to_cut) else -0.1
-                    slab_len_mm = depth_mm if (has_draft or flip_side_to_cut) else (depth_mm + 0.1)
-                    if has_draft:
-                        ext_tools.append(_build_tapered_single_solid(f, depth_mm, direction, draft_angle_rad, draft_outward))
-                    elif op == "cut" and not flip_side_to_cut:
-                        shifted = f.copy()
-                        shifted.translate(_to_vec(_v_scale(direction, -0.1)))
-                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1)))))
-                    else:
-                        ext_tools.append(_solid_clean(f.extrude(_to_vec(_v_scale(direction, depth_mm)))))
+                s1, off1, len1 = _extrude_one_side(f, direction, end_cond, node.get("depth"))
+                slab_start_mm, slab_len_mm = off1, len1
+                if end2 is not None:
+                    s2, off2, len2 = _extrude_one_side(f, neg_direction, str(end2), node.get("depth2"))
+                    slab_start_mm = min(off1, -off2 - len2)
+                    slab_len_mm = max(off1 + len1, -off2) - slab_start_mm
+                    ext_tools.append(_solid_clean(s1.fuse(s2)))
                 else:
-                    depth_mm = float(node["depth"]) * M_TO_MM
-                    slab_start_mm = 0.0 if (has_draft or flip_side_to_cut) else -0.1
-                    slab_len_mm = depth_mm if (has_draft or flip_side_to_cut) else (depth_mm + 0.1)
-                    if has_draft:
-                        ext_tools.append(_build_tapered_single_solid(f, depth_mm, direction, draft_angle_rad, draft_outward))
-                    elif op == "cut" and not flip_side_to_cut:
-                        shifted = f.copy()
-                        shifted.translate(_to_vec(_v_scale(direction, -0.1)))
-                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm + 0.1)))))
-                    else:
-                        ext_tools.append(_solid_clean(f.extrude(_to_vec(_v_scale(direction, depth_mm)))))
+                    ext_tools.append(s1)
 
             tool = ext_tools[0]
             for extra_tool in ext_tools[1:]:
@@ -2629,6 +2964,11 @@ def _compile_part_shape(
             bodies[nid] = active_solid
 
         elif ntype == "surface_sweep":
+            _ta = node.get("twist_angle")
+            if node.get("twist_ctrl") is not None or (
+                isinstance(_ta, (int, float)) and not isinstance(_ta, bool) and abs(float(_ta)) > 1e-12
+            ):
+                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: surface_sweep {nid!r} twisted sweep is unsupported")
             sk_id = str(node["sketch"])
             path_id = str(node["path"])
             prof_wires, _ = sketches[sk_id]
@@ -2817,6 +3157,11 @@ def _compile_part_shape(
             sketches[nid] = ([wire], h_frame)
 
         elif ntype == "sweep":
+            _ta = node.get("twist_angle")
+            if node.get("twist_ctrl") is not None or (
+                isinstance(_ta, (int, float)) and not isinstance(_ta, bool) and abs(float(_ta)) > 1e-12
+            ):
+                raise RuntimeError(f"CROSSCAD_GAP_REJECTED: sweep {nid!r} twisted sweep is unsupported")
             sk_id = str(node["sketch"])
             path_id = str(node["path"])
             prof_wires, _ = sketches[sk_id]
@@ -8567,8 +8912,91 @@ def _run_export_ir(job: dict[str, Any]) -> None:
         App.closeDocument(doc.Name)
 
 
+def _try_build_parametric_hybrid_brep_part(
+    doc: Any,
+    graph: dict[str, Any],
+    package_root: Path,
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Build native PartDesign::Body on a SHA-256 verified ``base_brep`` STEP solid with L4-editable holes."""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if not nodes or nodes[0].get("type") != "base_brep":
+        return None
+    if any(n.get("type") != "hole" for n in nodes[1:]):
+        return None
+    base_node = nodes[0]
+    base_shape = _load_verified_base_brep_shape(base_node, package_root)
+    if len(base_shape.Solids) != 1:
+        return None
+
+    import Sketcher
+
+    base_obj = doc.addObject("Part::Feature", "BaseBrep")
+    base_obj.Shape = base_shape
+    body = doc.addObject("PartDesign::Body", "Body")
+    body.BaseFeature = base_obj
+    doc.recompute()
+
+    notes: list[dict[str, Any]] = [
+        {"node_id": str(base_node.get("id")), "kind": "base_brep_loaded", "step_file": base_node.get("step_file")}
+    ]
+    for node in nodes[1:]:
+        nid = str(node.get("id") or "h")
+        pt_raw = node.get("point")
+        ax_raw = node.get("axis") or [0.0, 0.0, -1.0]
+        if not (isinstance(pt_raw, list) and len(pt_raw) == 3):
+            return None
+        diam_mm = float(node["diameter"]) * M_TO_MM
+        px, py, pz = float(pt_raw[0]) * M_TO_MM, float(pt_raw[1]) * M_TO_MM, float(pt_raw[2]) * M_TO_MM
+        ax = App.Vector(float(ax_raw[0]), float(ax_raw[1]), float(ax_raw[2]))
+        if ax.Length <= 1e-12:
+            return None
+        ax.normalize()
+        # Sketch normal points opposite to hole axis so Pocket cuts along +axis
+        sk_norm = App.Vector(-ax.x, -ax.y, -ax.z)
+        seed = App.Vector(1.0, 0.0, 0.0) if abs(sk_norm.x) < 0.9 else App.Vector(0.0, 1.0, 0.0)
+        xdir = seed - sk_norm * seed.dot(sk_norm)
+        xdir.normalize()
+        ydir = sk_norm.cross(xdir)
+        ydir.normalize()
+        # Anchor sketch origin on the hole plane at projection of world origin so (u, v) match world axes cleanly
+        p_world = App.Vector(px, py, pz)
+        plane_d = p_world.dot(sk_norm)
+        sk_origin = sk_norm * plane_d
+        u_mm = p_world.sub(sk_origin).dot(xdir)
+        v_mm = p_world.sub(sk_origin).dot(ydir)
+
+        sk = body.newObject("Sketcher::SketchObject", f"{nid}_sk")
+        rot = App.Rotation(xdir, ydir, sk_norm, "XYZ")
+        sk.Placement = App.Placement(sk_origin, rot)
+        gid = sk.addGeometry(Part.Circle(App.Vector(u_mm, v_mm, 0.0), App.Vector(0.0, 0.0, 1.0), diam_mm * 0.5), False)
+        c_d = sk.addConstraint(Sketcher.Constraint("Diameter", gid, diam_mm))
+        sk.renameConstraint(c_d, f"{sk.Name}__diameter")
+        c_x = sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, gid, 3, u_mm))
+        sk.renameConstraint(c_x, f"{sk.Name}__x")
+        c_y = sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, gid, 3, v_mm))
+        sk.renameConstraint(c_y, f"{sk.Name}__y")
+
+        pkt = body.newObject("PartDesign::Pocket", nid)
+        pkt.Profile = sk
+        pkt.Reversed = False
+        if bool(node.get("through", False)):
+            pkt.Type = "ThroughAll"
+        else:
+            pkt.Type = "Length"
+            pkt.Length = float(node["depth"]) * M_TO_MM
+        doc.recompute()
+        notes.append({"node_id": nid, "kind": "hybrid_hole_applied", "diameter_mm": diam_mm})
+
+    meta = dict(doc.Meta)
+    meta["crosscad_result_object"] = body.Name
+    meta["crosscad_parametric_mode"] = "hybrid_brep"
+    doc.Meta = meta
+    return body.Name, notes
+
+
 def _assert_no_unsupported_extrude_submodes(graph: dict[str, Any]) -> None:
     """Defense-in-depth worker guard matching offline adapter Fail-Closed rules."""
+    is_v15 = str(graph.get("schema_version") or "").startswith("crosscad-ir/1.5")
     for node in graph.get("nodes") or []:
         if not isinstance(node, dict):
             continue
@@ -8576,7 +9004,7 @@ def _assert_no_unsupported_extrude_submodes(graph: dict[str, Any]) -> None:
         if ntype not in ("extrude", "surface_extrude"):
             continue
         nid = node.get("id")
-        if node.get("thin") is True:
+        if node.get("thin") is True and (ntype == "surface_extrude" or not is_v15):
             raise RuntimeError(f"CROSSCAD_GAP_REJECTED: {ntype} {nid!r} thin=true is unsupported")
         if ntype == "surface_extrude":
             if node.get("flip_side_to_cut") is True:
@@ -8599,7 +9027,7 @@ def _has_advanced_extrude(graph: dict[str, Any]) -> bool:
     for node in graph.get("nodes") or []:
         if not isinstance(node, dict) or node.get("type") != "extrude":
             continue
-        if node.get("flip_side_to_cut") is True:
+        if node.get("flip_side_to_cut") is True or node.get("thin") is True or node.get("end2") is not None:
             return True
         if isinstance(node.get("region_anchors"), list) and len(node["region_anchors"]) > 0:
             return True
@@ -8753,6 +9181,8 @@ def run_job(job_path: str) -> None:
                     built = _try_build_parametric_surface_extrude(doc, graph)
                 if built is None and not advanced_ext:
                     built = _try_build_parametric_surface_offset(doc, graph)
+                if built is None:
+                    built = _try_build_parametric_hybrid_brep_part(doc, graph, pkg_root)
                 if built is not None:
                     res_name, metadata_notes = built
                     object_names.append(res_name)
@@ -8762,6 +9192,7 @@ def run_job(job_path: str) -> None:
                     shape, metadata_notes = _compile_part_shape(
                         graph,
                         doc=doc,
+                        package_root=pkg_root,
                         apply_sketch_intent=apply_sketch_intent,
                         intent_collector=intent_collector,
                     )
