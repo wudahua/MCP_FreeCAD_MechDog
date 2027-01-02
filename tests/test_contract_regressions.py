@@ -160,10 +160,14 @@ def test_late_screenshot_cleans_its_own_file(rpc_module, monkeypatch, tmp_path: 
     monkeypatch.setattr(rpc_module.tempfile, "mkstemp", lambda **kw: original_temp(dir=tmp_path, **kw))
     monkeypatch.setattr(rpc_module, "get_displayed_3d_view", lambda: object())
     release = threading.Event()
+    finished = threading.Event()
     def capture(path: str, *_args) -> bool:
-        assert release.wait(2)
-        Path(path).write_bytes(b"late image")
-        return True
+        try:
+            assert release.wait(2)
+            Path(path).write_bytes(b"late image")
+            return True
+        finally:
+            finished.set()
     monkeypatch.setattr(rpc_module, "save_active_screenshot", capture)
     try:
         with pytest.raises(Fault, match="timed out"):
@@ -171,6 +175,12 @@ def test_late_screenshot_cleans_its_own_file(rpc_module, monkeypatch, tmp_path: 
     finally:
         release.set()
     rpc_module.test_dispatch._waker.join()
+    assert finished.wait(2)
+    import time
+
+    deadline = time.monotonic() + 1.0
+    while list(tmp_path.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert list(tmp_path.iterdir()) == []
 
 

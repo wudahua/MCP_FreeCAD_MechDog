@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,65 @@ import Sketcher
 
 DENSITY_KG_M3 = 1000.0
 MM5_TO_KG_M2 = DENSITY_KG_M3 * 1e-15  # 1e-12
+
+
+def _export_shape_safe(target: Any, out_path: Path, fmt: str) -> int:
+    """Export target shape to STL or STEP safely on Windows/non-ASCII/FreeCAD 26.3+.
+
+    FreeCAD 26.3 headless ``Shape.exportStl`` silently writes nothing on non-ASCII
+    paths; ``Mesh.export`` works on both ASCII and Unicode paths, and we keep an
+    ASCII temp-file fallback for both STL and STEP.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+
+    def _non_empty(p: Path) -> bool:
+        try:
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
+    if fmt == "stl":
+        try:
+            import Mesh
+
+            Mesh.export([target], str(out_path))
+        except Exception:
+            pass
+        if not _non_empty(out_path):
+            with tempfile.TemporaryDirectory(prefix="fc_stl_") as td:
+                tmp_stl = Path(td) / "model.stl"
+                try:
+                    import Mesh
+
+                    Mesh.export([target], str(tmp_stl))
+                except Exception:
+                    pass
+                if not _non_empty(tmp_stl):
+                    target.Shape.exportStl(str(tmp_stl))
+                if _non_empty(tmp_stl):
+                    shutil.move(str(tmp_stl), str(out_path))
+        if not _non_empty(out_path):
+            raise RuntimeError(f"STL_EXPORT_FAILED: FreeCAD did not write non-empty STL file to {out_path}")
+        return int(out_path.stat().st_size)
+
+    is_ascii = str(out_path).isascii()
+    if is_ascii:
+        target.Shape.exportStep(str(out_path))
+    if not _non_empty(out_path):
+        with tempfile.TemporaryDirectory(prefix="fc_step_") as td:
+            tmp_step = Path(td) / "model.step"
+            target.Shape.exportStep(str(tmp_step))
+            if _non_empty(tmp_step):
+                shutil.move(str(tmp_step), str(out_path))
+    if not _non_empty(out_path):
+        raise RuntimeError(f"STEP_EXPORT_FAILED: FreeCAD did not write non-empty STEP file to {out_path}")
+    return int(out_path.stat().st_size)
+
 
 PLANE_MAP = {
     "xy": "XY_Plane",
@@ -866,12 +927,9 @@ def apply_step(doc: Any, step: dict[str, Any]) -> dict[str, Any]:
     if op in ("export_step", "export_stl"):
         target = _target_measure_object(doc, step.get("body"))
         out_path = Path(str(step["output_path"])).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        if op == "export_step":
-            target.Shape.exportStep(str(out_path))
-        else:
-            target.Shape.exportStl(str(out_path))
-        return {"op": op, "exported_path": str(out_path), "size_bytes": out_path.stat().st_size}
+        fmt = "step" if op == "export_step" else "stl"
+        size_bytes = _export_shape_safe(target, out_path, fmt)
+        return {"op": op, "exported_path": str(out_path), "size_bytes": size_bytes}
 
     raise ValueError(f"Unsupported parametric modeling op: {op!r}")
 

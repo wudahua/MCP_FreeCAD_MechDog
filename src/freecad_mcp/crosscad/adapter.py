@@ -70,6 +70,13 @@ def _build_warning_details(
                 entry["path"] = w.get("path")
             if w.get("node_id") is not None:
                 entry["node_id"] = w.get("node_id")
+            if code == "UNCALIBRATED_EXTRUDE_SUBMODE":
+                entry["calibrated_kernels"] = ["freecad"]
+                entry["guidance"] = (
+                    "CrossCAD-IR L0 warns because not all 4 CAD kernels calibrate this submode yet; "
+                    "FreeCAD L3 supports draft_angle+draft_outward and Layer 1 region_anchors in B-Rep mode. "
+                    "L0/L2 errors still fail closed."
+                )
             details.append(entry)
     for code in adapter_warnings:
         if code in seen_codes:

@@ -701,6 +701,8 @@ class FreeCADRPC:
         None means no matching displayed 3D view. Other failures are RPC faults.
         The GUI task owns the file, including cleanup after a caller timeout.
         """
+        caller_abandoned = [False]
+
         def task() -> dict[str, Any]:
             if self._policy.restricted:
                 self._policy.require_document(FreeCAD.ActiveDocument)
@@ -714,6 +716,8 @@ class FreeCADRPC:
             os.close(fd)
             try:
                 result = save_active_screenshot(tmp_path, view_name, width, height, focus_object)
+                if caller_abandoned[0]:
+                    return {"image": None}
                 if result is not True:
                     raise RuntimeError(f"Screenshot failed: {result}")
                 with open(tmp_path, "rb") as stream:
@@ -722,11 +726,15 @@ class FreeCADRPC:
                     raise RuntimeError("Screenshot renderer produced an empty image")
                 return {"image": base64.b64encode(data).decode("utf-8")}
             finally:
-                os.unlink(tmp_path)
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
 
         result = self._dispatch_gui(task, operation_name="get_active_screenshot")
         if isinstance(result, dict) and "image" in result:
             return result["image"]
+        caller_abandoned[0] = True
         raise Fault(1, json.dumps(_err(result), default=str))
 
     def _create_document_gui(self, name):

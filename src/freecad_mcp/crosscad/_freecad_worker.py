@@ -3867,7 +3867,7 @@ def _try_build_parametric_assembly(
 
 
 def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
-    """Build simple planar sketch + Pad/Pocket chains as native PartDesign features."""
+    """Build planar sketch (single or multi-primitive rectangle/circle) + Pad/Pocket chains as native PartDesign features."""
     import Sketcher
 
     nodes = graph.get("nodes") or []
@@ -3878,22 +3878,22 @@ def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[s
         return None
     if not all(isinstance(n.get("frame"), dict) for n in nodes if n["type"] == "sketch"):
         return None
-    # Restrict to XY front-plane canonical sketches with single rectangle or circle
+
+    basis = str(graph.get("extrude_direction_basis") or "sketch_frame")
+    # Restrict to canonical XY front-plane sketches with rectangle/circle primitives
     for n in nodes:
         if n["type"] == "sketch":
             prof = n.get("profile") or []
-            if len(prof) != 1 or prof[0].get("kind") not in ("rectangle", "circle"):
+            if not prof or not all(isinstance(p, dict) and p.get("kind") in ("rectangle", "circle") for p in prof):
                 return None
             f = n["frame"]
             if tuple(round(float(x), 6) for x in f.get("xdir", [])) != (1.0, 0.0, 0.0):
                 return None
             if tuple(round(float(x), 6) for x in f.get("ydir", [])) != (0.0, 1.0, 0.0):
                 return None
-            if abs(float(f.get("origin", [0, 0, 0])[2])) > 1e-6:
-                return None
         elif n["type"] == "extrude":
             end_c = str(n.get("end") or n.get("end_condition") or "blind")
-            if end_c not in ("blind", "through_all"):
+            if end_c not in ("blind", "through_all", "mid_plane"):
                 return None
     # First extrude must be boss
     ext_nodes = [n for n in nodes if n["type"] == "extrude"]
@@ -3902,77 +3902,112 @@ def _try_build_parametric_partdesign(doc: Any, graph: dict[str, Any]) -> tuple[s
 
     sk_map = {str(n["id"]): n for n in nodes if n["type"] == "sketch"}
     body = doc.addObject("PartDesign::Body", "Body")
+    created_objs: list[Any] = [body]
     doc.recompute()
     notes: list[dict[str, Any]] = []
-    for n in ext_nodes:
-        sk_id = str(n["sketch"])
-        sk_node = sk_map[sk_id]
-        prim = sk_node["profile"][0]
-        sk = body.newObject("Sketcher::SketchObject", sk_id)
-        sk.AttachmentSupport = [(doc.getObject("XY_Plane"), "")]
-        sk.MapMode = "FlatFace"
-        cx = float(prim.get("cx", 0.0)) * M_TO_MM
-        cy = float(prim.get("cy", 0.0)) * M_TO_MM
-        if prim["kind"] == "rectangle":
-            hw = float(prim["width"]) * 0.5 * M_TO_MM
-            hh = float(prim["height"]) * 0.5 * M_TO_MM
-            pts = [
-                App.Vector(cx - hw, cy - hh, 0),
-                App.Vector(cx + hw, cy - hh, 0),
-                App.Vector(cx + hw, cy + hh, 0),
-                App.Vector(cx - hw, cy + hh, 0),
-            ]
-            for i in range(4):
-                sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
-            for i in range(4):
-                sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
-            sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
-            sk.addConstraint(Sketcher.Constraint("Vertical", 1))
-            sk.addConstraint(Sketcher.Constraint("Horizontal", 2))
-            sk.addConstraint(Sketcher.Constraint("Vertical", 3))
-            cw = sk.addConstraint(Sketcher.Constraint("DistanceX", 0, 1, 0, 2, hw * 2.0))
-            sk.renameConstraint(cw, f"{sk_id}__width")
-            ch = sk.addConstraint(Sketcher.Constraint("DistanceY", 1, 1, 1, 2, hh * 2.0))
-            sk.renameConstraint(ch, f"{sk_id}__height")
-            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
-                sk.addConstraint(Sketcher.Constraint("Symmetric", 0, 1, 2, 1, -1, 1))
-            else:
-                sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 1, cx - hw))
-                sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 1, cy - hh))
-        else:
-            if "diameter" in prim:
-                diam_mm = float(prim["diameter"]) * M_TO_MM
-            else:
-                diam_mm = float(prim["radius"]) * 2.0 * M_TO_MM
-            sk.addGeometry(Part.Circle(App.Vector(cx, cy, 0), App.Vector(0, 0, 1), diam_mm * 0.5), False)
-            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
-                sk.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
-            else:
-                sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, 0, 3, cx))
-                sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, 0, 3, cy))
-            cd = sk.addConstraint(Sketcher.Constraint("Diameter", 0, diam_mm))
-            sk.renameConstraint(cd, f"{sk_id}__diameter")
+    try:
+        for n in ext_nodes:
+            sk_id = str(n["sketch"])
+            sk_node = sk_map[sk_id]
+            prof = sk_node["profile"]
+            orig = sk_node["frame"].get("origin", [0.0, 0.0, 0.0])
+            ox_mm, oy_mm, oz_mm = float(orig[0]) * M_TO_MM, float(orig[1]) * M_TO_MM, float(orig[2]) * M_TO_MM
+            sk = body.newObject("Sketcher::SketchObject", sk_id)
+            created_objs.append(sk)
+            sk.AttachmentSupport = [(doc.getObject("XY_Plane"), "")]
+            sk.MapMode = "FlatFace"
+            if abs(ox_mm) > 1e-6 or abs(oy_mm) > 1e-6 or abs(oz_mm) > 1e-6:
+                sk.AttachmentOffset = App.Placement(App.Vector(ox_mm, oy_mm, oz_mm), App.Rotation())
 
-        op = str(n.get("operation", "boss"))
-        end_c = str(n.get("end") or n.get("end_condition") or "blind")
-        rev = bool(n.get("reversed", False))
-        nid = str(n["id"])
-        if op == "boss":
-            pad = body.newObject("PartDesign::Pad", nid)
-            pad.Profile = sk
-            pad.Length = float(n["depth"]) * M_TO_MM
-            pad.Reversed = rev
-        else:
-            pkt = body.newObject("PartDesign::Pocket", nid)
-            pkt.Profile = sk
-            # Sketch on XY_Plane with cut going +Z requires Reversed=True on PartDesign::Pocket
-            pkt.Reversed = not rev
-            if end_c == "through_all":
-                pkt.Type = "ThroughAll"
+            single_prim = len(prof) == 1
+            for pidx, prim in enumerate(prof):
+                suffix = "" if single_prim else f"_{pidx}"
+                cx = float(prim.get("cx", 0.0)) * M_TO_MM
+                cy = float(prim.get("cy", 0.0)) * M_TO_MM
+                if prim["kind"] == "rectangle":
+                    hw = float(prim["width"]) * 0.5 * M_TO_MM
+                    hh = float(prim["height"]) * 0.5 * M_TO_MM
+                    base_g = len(sk.Geometry)
+                    pts = [
+                        App.Vector(cx - hw, cy - hh, 0),
+                        App.Vector(cx + hw, cy - hh, 0),
+                        App.Vector(cx + hw, cy + hh, 0),
+                        App.Vector(cx - hw, cy + hh, 0),
+                    ]
+                    for i in range(4):
+                        sk.addGeometry(Part.LineSegment(pts[i], pts[(i + 1) % 4]), False)
+                    for i in range(4):
+                        sk.addConstraint(Sketcher.Constraint("Coincident", base_g + i, 2, base_g + ((i + 1) % 4), 1))
+                    sk.addConstraint(Sketcher.Constraint("Horizontal", base_g))
+                    sk.addConstraint(Sketcher.Constraint("Vertical", base_g + 1))
+                    sk.addConstraint(Sketcher.Constraint("Horizontal", base_g + 2))
+                    sk.addConstraint(Sketcher.Constraint("Vertical", base_g + 3))
+                    cw = sk.addConstraint(Sketcher.Constraint("DistanceX", base_g, 1, base_g, 2, hw * 2.0))
+                    sk.renameConstraint(cw, f"{sk_id}__width{suffix}")
+                    ch = sk.addConstraint(Sketcher.Constraint("DistanceY", base_g + 1, 1, base_g + 1, 2, hh * 2.0))
+                    sk.renameConstraint(ch, f"{sk_id}__height{suffix}")
+                    if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                        sk.addConstraint(Sketcher.Constraint("Symmetric", base_g, 1, base_g + 2, 1, -1, 1))
+                    else:
+                        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, base_g, 1, cx - hw))
+                        sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, base_g, 1, cy - hh))
+                else:
+                    if "diameter" in prim:
+                        diam_mm = float(prim["diameter"]) * M_TO_MM
+                    else:
+                        diam_mm = float(prim["radius"]) * 2.0 * M_TO_MM
+                    gi = len(sk.Geometry)
+                    sk.addGeometry(Part.Circle(App.Vector(cx, cy, 0), App.Vector(0, 0, 1), diam_mm * 0.5), False)
+                    if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                        sk.addConstraint(Sketcher.Constraint("Coincident", gi, 3, -1, 1))
+                    else:
+                        sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, gi, 3, cx))
+                        sk.addConstraint(Sketcher.Constraint("DistanceY", -1, 1, gi, 3, cy))
+                    cd = sk.addConstraint(Sketcher.Constraint("Diameter", gi, diam_mm))
+                    sk.renameConstraint(cd, f"{sk_id}__diameter{suffix}")
+
+            op = str(n.get("operation", "boss"))
+            end_c = str(n.get("end") or n.get("end_condition") or "blind")
+            eff_dir = _resolve_extrude_dir(n, sk_node, basis)
+            go_neg_z = eff_dir[2] < 0.0
+            nid = str(n["id"])
+            if op == "boss":
+                pad = body.newObject("PartDesign::Pad", nid)
+                created_objs.append(pad)
+                pad.Profile = sk
+                pad.Length = float(n["depth"]) * M_TO_MM
+                pad.Midplane = end_c == "mid_plane"
+                pad.Reversed = go_neg_z if end_c != "mid_plane" else False
             else:
-                pkt.Type = "Length"
-                pkt.Length = float(n["depth"]) * M_TO_MM
-        notes.append({"node_id": nid, "kind": "parametric_partdesign", "operation": op, "end": end_c})
+                pkt = body.newObject("PartDesign::Pocket", nid)
+                created_objs.append(pkt)
+                pkt.Profile = sk
+                # Sketch on XY_Plane with cut going +Z requires Reversed=True on PartDesign::Pocket
+                pkt.Reversed = (not go_neg_z) if end_c != "mid_plane" else False
+                if end_c == "through_all":
+                    pkt.Type = "ThroughAll"
+                else:
+                    pkt.Type = "Length"
+                    pkt.Length = float(n["depth"]) * M_TO_MM
+                    pkt.Midplane = end_c == "mid_plane"
+            notes.append({"node_id": nid, "kind": "parametric_partdesign", "operation": op, "end": end_c})
+
+        doc.recompute()
+        errored = [
+            o for o in created_objs
+            if "Invalid" in getattr(o, "State", []) or "Error" in getattr(o, "State", [])
+        ]
+        if errored or body.Shape is None or body.Shape.isNull() or not body.Shape.isValid() or not body.Shape.Solids or float(body.Shape.Volume) <= 0.0:
+            raise RuntimeError("PartDesign fallback validation failed")
+    except Exception:
+        for obj in reversed(created_objs):
+            try:
+                if doc.getObject(obj.Name) is not None:
+                    doc.removeObject(obj.Name)
+            except Exception:
+                pass
+        doc.recompute()
+        return None
 
     meta = dict(doc.Meta)
     meta["crosscad_result_object"] = body.Name
@@ -5096,23 +5131,17 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
             if tid == "PartDesign::Pocket" and str(obj.Type) == "ThroughAll":
                 continue
             val_mm = float(obj.Length.Value)
-            params.append({
+            entry: dict[str, Any] = {
                 "canonical": f"{obj.Name}.depth",
                 "object_name": obj.Name,
                 "kind": "feature_length",
                 "property": "Length",
                 "value_mm": val_mm,
                 "value_m": val_mm * 1e-3,
-            })
+            }
             if tid == "PartDesign::Pad":
-                params.append({
-                    "canonical": f"{obj.Name}.thickness",
-                    "object_name": obj.Name,
-                    "kind": "feature_length",
-                    "property": "Length",
-                    "value_mm": val_mm,
-                    "value_m": val_mm * 1e-3,
-                })
+                entry["aliases"] = [f"{obj.Name}.thickness"]
+            params.append(entry)
         elif tid == "PartDesign::Fillet":
             val_mm = float(obj.Radius.Value)
             params.append({
@@ -5230,12 +5259,18 @@ def _collect_editable_params(doc: Any) -> list[dict[str, Any]]:
 
 def _match_editable_param(params: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
     q = query.strip()
-    exact = [p for p in params if p["canonical"] == q or p.get("constraint_name") == q]
+    exact = [
+        p for p in params
+        if p["canonical"] == q or p.get("constraint_name") == q or q in (p.get("aliases") or ())
+    ]
     if exact:
         return exact
     if ".profile[0]." in q:
         norm_q = q.replace(".profile[0].", ".")
-        exact_norm = [p for p in params if p["canonical"] == norm_q]
+        exact_norm = [
+            p for p in params
+            if p["canonical"] == norm_q or norm_q in (p.get("aliases") or ())
+        ]
         if exact_norm:
             return exact_norm
     prop_match = [
@@ -5261,6 +5296,11 @@ def _run_inspect_params(job: dict[str, Any]) -> None:
             "freecad_version": ".".join(App.Version()[:3]),
             "occt_version": Part.OCC_VERSION,
         }
+        if not params and doc.Meta.get("crosscad_parametric_mode", "brep") == "brep":
+            payload["hint"] = (
+                "Static B-Rep document has no editable feature parameters. "
+                "Use standard sketch+extrude IR, sketch_intent_partdesign IR, or freecad_build_parametric_part."
+            )
         out_result.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         App.closeDocument(doc.Name)
@@ -6794,6 +6834,10 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             "code": "GAP_BREP_ONLY_NO_FEATURE_TREE",
             "parametric_mode": "brep_only",
             "error": "Document contains only static B-Rep / mesh geometry without a parametric feature tree.",
+            "hint": (
+                "Only parametric PartDesign/Part feature trees can be reverse-exported to Layer 1 IR. "
+                "Build via freecad_build_parametric_part or standard sketch+extrude / sketch_intent_partdesign IR."
+            ),
             "object_types": obj_types,
             "unsupported_types": sorted({
                 getattr(o, "TypeId", "") for o in geom_objs if _is_dead_brep_obj(o)
@@ -8017,6 +8061,10 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             "code": "GAP_BREP_ONLY_NO_FEATURE_TREE",
             "parametric_mode": "brep_only",
             "error": "No exportable parametric features found in document.",
+            "hint": (
+                "Only parametric PartDesign/Part feature trees can be reverse-exported to Layer 1 IR. "
+                "Build via freecad_build_parametric_part or standard sketch+extrude / sketch_intent_partdesign IR."
+            ),
             "object_types": obj_types,
             "unsupported_types": [],
             "shape_summary": _collect_shape_summary(bodies or top_geom),
@@ -8537,6 +8585,16 @@ def run_job(job_path: str) -> None:
             n for n in metadata_notes
             if isinstance(n, dict) and n.get("kind") == "fillet_degraded_skipped_edges"
         ]
+        is_editable = bool(writable_parameters)
+        is_exportable = parametric_mode != "brep"
+        fallback_reason: str | None = None
+        if parametric_mode == "brep":
+            if _has_advanced_extrude(graph):
+                fallback_reason = "Advanced extrude submode (draft_angle/region_anchors/flip_side_to_cut) uses B-Rep lowering."
+            elif is_asm:
+                fallback_reason = "Assembly leaf shapes compiled in B-Rep mode."
+            else:
+                fallback_reason = "IR contains feature/sketch pattern outside native PartDesign lowering; compiled as static B-Rep."
         payload = {
             "ok": True,
             "verify_mode": "final_reload",
@@ -8545,6 +8603,11 @@ def run_job(job_path: str) -> None:
             "transfer_tier": transfer_tier,
             "parametric_mode": parametric_mode,
             "writable_parameters": writable_parameters,
+            "capability": {
+                "editable": is_editable,
+                "exportable": is_exportable,
+                "fallback_reason": fallback_reason,
+            },
             "fcstd_path": out_fcstd,
             "component_count": len(component_baselines),
             "baseline": baseline,

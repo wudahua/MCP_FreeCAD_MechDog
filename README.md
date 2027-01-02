@@ -4,7 +4,7 @@
 >
 > 详见 [FORK.md](FORK.md)（上游基线与合规边界）与 [AGENTS.md](AGENTS.md)（`CrossCAD-IR §7.2` 异步协同协议）。
 
-### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.3.0` · 锁 `crosscad-ir v1.4.1`）
+### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.6.5` · 锁 `crosscad-ir v1.4.5`）
 
 - **离线 `L1/L2` 黑盒适配器**（`58/58` 冻结样件，严禁导入 FreeCAD，必报 `native_called: false`，已在 `CrossCAD-IR` PR #100 置 `✅`）：
   ```bash
@@ -17,6 +17,7 @@
 - **结构化原生 `PartDesign` 参数化建模工具**（带命名约束草图、`kind`/`type` 兼容、`bspline`/`arc`、`body.Tip` 自动推进、临界圆角诊断与可选退避、OCCT 崩溃隔离、`Compound` 加权质心 + `face_type_census`、`transform_13` 装配与 `mates` 持久化）：
   `freecad_create_body`、`freecad_create_sketch`、`freecad_pad`（`length`/`up_to_next`）、`freecad_pocket`（`length`/`through_all`/`up_to_next`）、`freecad_revolve`（含 `cut=True` Groove）、`freecad_hole`、`freecad_fillet_chamfer`（含 `allow_critical_radius_backoff`）、`freecad_sweep_or_shell`（`pipe`/`sweep`/`thickness`）、`freecad_mirror`、`freecad_helix`、`freecad_export_model`、`freecad_measure_body`、`freecad_build_parametric_part`、`freecad_assemble_parts`
 - **双版本 Windows CI 矩阵**：`FreeCAD 1.1.4` + `FreeCAD 26.3`（OCCT `8.0.2`）并行门禁。
+- **Windows 升级提示**：运行 `uv sync --locked` 升级前，请先退出 MCP 客户端或停止常驻 `freecad-mcp.exe` 子进程（避免 Windows `os error 32` 可执行文件占用；也可改用 `python -m freecad_mcp.server` 启动）；同步 `addon/FreeCADMCP` 至 FreeCAD `Mod/` 目录后需**重启 FreeCAD** 使新插件版本生效。
 
 ---
 

@@ -276,13 +276,14 @@ def _check_freecad_connection(current: ServerState) -> FreeCADConnection:
                 "Failed to connect to FreeCAD. Make sure the FreeCAD addon is running."
             )
     notice = connection.check_addon_version()
+    effective_notice = notice or getattr(connection, "package_version_notice", None)
     with current.lock:
         current.freecad_connection = connection
-        if notice != current.last_version_notice:
-            current.version_notice = notice
-            current.last_version_notice = notice
-            if notice:
-                logger.warning(notice)
+        if effective_notice != current.last_version_notice:
+            current.version_notice = effective_notice
+            current.last_version_notice = effective_notice
+            if effective_notice:
+                logger.warning(effective_notice)
     return connection
 
 
@@ -1127,6 +1128,7 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
     bundled_addon_version = _read_bundled_addon_version()
     connected_addon_version: str | None = None
     addon_version_match: bool | None = None
+    addon_probe_status = "unreachable"
     conn = state.freecad_connection
     if conn is not None:
         try:
@@ -1135,8 +1137,30 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
                 raw_ver = rpc_status.get("addon_version")
                 if raw_ver is not None:
                     connected_addon_version = str(raw_ver).strip() or None
+                    addon_probe_status = "cached"
         except Exception:
             connected_addon_version = None
+            addon_probe_status = "unreachable"
+    else:
+        probe = FreeCADConnection(
+            host=state.rpc_host,
+            port=9875,
+            timeout=0.4,
+            token=state.auth_token,
+            restricted_mode=state.restricted_mode,
+        )
+        try:
+            rpc_status = probe.get_rpc_status()
+            if isinstance(rpc_status, dict):
+                raw_ver = rpc_status.get("addon_version")
+                if raw_ver is not None:
+                    connected_addon_version = str(raw_ver).strip() or None
+                    addon_probe_status = "connected"
+        except Exception:
+            connected_addon_version = None
+            addon_probe_status = "unreachable"
+        finally:
+            probe.disconnect()
     if connected_addon_version is not None:
         addon_version_match = connected_addon_version == __version__
 
@@ -1147,6 +1171,7 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
         "bundled_addon_version": bundled_addon_version,
         "connected_addon_version": connected_addon_version,
         "addon_version_match": addon_version_match,
+        "addon_probe_status": addon_probe_status,
         "upstream_base": "neka-nat/freecad-mcp@771b7f10",
         "license": "MIT",
         "cad_backend": "freecad",
@@ -1155,8 +1180,19 @@ def freecad_server_info(ctx: Context) -> ToolResponse:
         "crosscad_ir_version": crosscad_version,
         "conformance_level": CONFORMANCE_LEVEL,
         "parametric_lowering_modes": {
+            "partdesign": ["sketch(rectangle/circle, multi-contour)", "extrude(blind/through_all/mid_plane)"],
             "sketch_intent_partdesign": ["sketch", "extrude", "fillet", "chamfer", "mirror"],
-            "brep_fallback_note": "Complex circular_pattern / multi-body chains fall back to brep mode.",
+            "brep_fallback_note": (
+                "Advanced extrude submodes (draft_angle, region_anchors, flip_side_to_cut) and "
+                "complex circular_pattern / multi-body chains fall back to static brep mode."
+            ),
+        },
+        "extrude_submode_support": {
+            "standard_sketch_extrude": "supported_partdesign",
+            "draft_angle_with_draft_outward": "supported_brep",
+            "region_anchors_layer1": "supported_brep",
+            "flip_side_to_cut": "blocked_l0_gap",
+            "thin": "blocked_l2_gap",
         },
         "freecad_cmd_detected": _detect_server_freecadcmd(),
         "restricted_mode": state.restricted_mode,
@@ -1177,10 +1213,15 @@ def freecad_execute_ir(
 ) -> ToolResponse:
     """Compile a CrossCAD-IR graph (str JSON, dict, or file path) into a native .FCStd with final_reload SI baseline.
 
-    Note: ``sketch_intent_partdesign`` natively lowers ``sketch/extrude/fillet/chamfer/mirror``;
-    complex ``circular_pattern`` chains fall back to ``brep`` mode. When ``baseline_file`` is
-    provided (or a sibling ``<key>.baseline.json`` exists for ``ir_file``), enforces fail-closed
-    baseline comparison via ``crosscad_ir.baseline.compare``.
+    Standard ``sketch`` (single or multi-primitive ``rectangle``/``circle``, incl. concentric rings) +
+    ``extrude`` (``blind``/``through_all``/``mid_plane``) on canonical ``front``/``top``/``right`` planes
+    lowers to editable/exportable ``PartDesign::Body`` (``parametric_mode="partdesign"``).
+    ``sketch_intent_partdesign`` lowers ``sketch/extrude/fillet/chamfer/mirror``.
+    Advanced extrude submodes (``draft_angle``, ``region_anchors``, ``flip_side_to_cut``) and complex
+    ``circular_pattern`` / multi-body chains fall back to static ``brep`` mode; check
+    ``capability: {editable, exportable, fallback_reason}`` in the reply.
+    When ``baseline_file`` is provided (or a sibling ``<key>.baseline.json`` exists for ``ir_file``),
+    enforces fail-closed baseline comparison via ``crosscad_ir.baseline.compare``.
     """
     import json
     import tempfile

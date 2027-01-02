@@ -6,7 +6,7 @@ import threading
 import xmlrpc.client
 from typing import Any
 
-from .version import addon_version_warning, is_missing_method_fault
+from .version import addon_package_version_mismatch, addon_version_warning, is_missing_method_fault
 
 
 logger = logging.getLogger("FreeCADMCPserver")
@@ -72,6 +72,7 @@ class FreeCADConnection:
     ):
         self.restricted_mode = restricted_mode
         self.server_id: str | None = None
+        self.package_version_notice: str | None = None
         self.compatibility: dict[str, Any] = {"state": "unchecked"}
         self._budget_lock = threading.Lock()
         self._uri = f"http://{host}:{port}"
@@ -140,6 +141,7 @@ class FreeCADConnection:
         self.server_id = status.get("server_id")
         self._adopt_budgets(status)
         notice = addon_version_warning(status)
+        self.package_version_notice = addon_package_version_mismatch(status)
         self.compatibility = {"state": "mismatch" if notice else "compatible",
                               "server_id": self.server_id,
                               "protocol_version": status.get("protocol_version")}
