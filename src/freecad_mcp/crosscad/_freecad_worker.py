@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1400,6 +1401,7 @@ def _build_constrained_sketch_object(
 
     sk.solve()
     constr_flags = [bool(sk.getConstruction(i)) for i in range(sk.GeometryCount)]
+    initial_geoms = [g.copy() for g in sk.Geometry]
 
     # Baseline coordinate snapshot for frozen <= 1e-6 m (1e-3 mm) rollback check
     def _snapshot_coords() -> tuple[list[tuple[int, int, App.Vector]], list[tuple[int, float]]]:
@@ -1421,6 +1423,16 @@ def _build_constrained_sketch_object(
 
     base_pts, base_rads = _snapshot_coords()
 
+    def _has_valid_radii() -> bool:
+        for gid, _ in base_rads:
+            try:
+                r = float(sk.Geometry[gid].Radius)
+            except Exception:
+                return False
+            if not math.isfinite(r) or r <= 1e-6:
+                return False
+        return True
+
     def _max_disp_mm() -> float:
         md = 0.0
         for gid, pid, bpt in base_pts:
@@ -1432,6 +1444,12 @@ def _build_constrained_sketch_object(
             if d > md:
                 md = d
         return md
+
+    budget_s = float(os.environ.get("CROSSCAD_SKETCH_INTENT_BUDGET_S", "10.0"))
+    step_slow_s = float(os.environ.get("CROSSCAD_SKETCH_STEP_SLOW_S", "2.0"))
+    intent_t0 = time.monotonic()
+    budget_exceeded = False
+    degenerate_fallback = False
 
     def _resolve_ref(ref_obj: dict[str, Any]) -> tuple[int, int, str, bool] | None:
         eid = str(ref_obj.get("eid") or "")
@@ -1466,16 +1484,24 @@ def _build_constrained_sketch_object(
         *,
         rename_to: str | None = None,
     ) -> bool:
-        if not c_objs:
+        nonlocal budget_exceeded
+        if not c_objs or budget_exceeded:
+            return False
+        if (time.monotonic() - intent_t0) > budget_s:
+            budget_exceeded = True
             return False
         saved_geoms = [g.copy() for g in sk.Geometry]
         added: list[int] = []
+        t_step = time.monotonic()
         try:
             for co in c_objs:
                 added.append(sk.addConstraint(co))
             rc = sk.solve()
+            dt_step = time.monotonic() - t_step
+            radii_ok = _has_valid_radii()
             has_bad = (
                 rc != 0
+                or not radii_ok
                 or bool(getattr(sk, "ConflictingConstraints", []))
                 or bool(getattr(sk, "RedundantConstraints", []))
                 or bool(getattr(sk, "PartiallyRedundantConstraints", []))
@@ -1488,12 +1514,16 @@ def _build_constrained_sketch_object(
                 sk.Geometry = saved_geoms
                 for i, fl in enumerate(constr_flags):
                     sk.setConstruction(i, fl)
-                sk.solve()
+                if (not radii_ok) or dt_step > step_slow_s or (time.monotonic() - intent_t0) > budget_s:
+                    budget_exceeded = True
                 return False
             if rename_to and len(added) == 1:
                 sk.renameConstraint(added[0], rename_to)
+            if dt_step > step_slow_s or (time.monotonic() - intent_t0) > budget_s:
+                budget_exceeded = True
             return True
-        except Exception:
+        except Exception as exc:
+            dt_step = time.monotonic() - t_step
             for idx_del in sorted(added, reverse=True):
                 try:
                     sk.delConstraint(idx_del)
@@ -1503,9 +1533,16 @@ def _build_constrained_sketch_object(
                 sk.Geometry = saved_geoms
                 for i, fl in enumerate(constr_flags):
                     sk.setConstruction(i, fl)
-                sk.solve()
             except Exception:
                 pass
+            emsg = str(exc)
+            if (
+                "SetRadius" in emsg
+                or "degenerate" in emsg.lower()
+                or dt_step > step_slow_s
+                or (time.monotonic() - intent_t0) > budget_s
+            ):
+                budget_exceeded = True
             return False
 
     summary = sk_node.get("intent_summary") if isinstance(sk_node.get("intent_summary"), dict) else {}
@@ -1563,6 +1600,9 @@ def _build_constrained_sketch_object(
 
     if apply_intent and (in_constrs or in_dims):
         for c in sorted((x for x in in_constrs if isinstance(x, dict)), key=_prio):
+            if budget_exceeded:
+                c_rolled_back += 1
+                continue
             ctype = str(c.get("type") or "")
             raw_r = _raw_item_refs(c, True)
             ok_c = False
@@ -1657,6 +1697,9 @@ def _build_constrained_sketch_object(
         used_dim_names: set[str] = set()
         for didx, dim in enumerate(in_dims, 1):
             if not isinstance(dim, dict):
+                continue
+            if budget_exceeded:
+                d_rolled_back += 1
                 continue
             dtype = str(dim.get("type") or "")
             raw_val = float(dim.get("value", 0.0))
@@ -1754,7 +1797,7 @@ def _build_constrained_sketch_object(
                 d_rolled_back += 1
 
     auxiliary_added = 0
-    if apply_intent and (in_constrs or in_dims):
+    if apply_intent and (in_constrs or in_dims) and not budget_exceeded:
         # Topological vertex-weld Coincident for adjacent non-construction loop endpoints
         # that lack explicit shared-vertex constraints in the IR. Counted strictly in
         # auxiliary_added (never constraints_retained) per Phase 8 Red Line #2.
@@ -1794,8 +1837,12 @@ def _build_constrained_sketch_object(
                 continue
 
         for i in range(len(ep_nodes)):
+            if budget_exceeded:
+                break
             g1, p1, pt1 = ep_nodes[i]
             for j in range(i + 1, len(ep_nodes)):
+                if budget_exceeded:
+                    break
                 g2, p2, pt2 = ep_nodes[j]
                 if g1 >= g2:
                     continue
@@ -1807,9 +1854,37 @@ def _build_constrained_sketch_object(
                     _uf_union((g1, p1), (g2, p2))
                     auxiliary_added += 1
 
+    if apply_intent and (in_constrs or in_dims):
+        try:
+            rc_final = sk.solve()
+            if rc_final != 0 or not _has_valid_radii() or _max_disp_mm() > _ROLLBACK_DISP_MM:
+                raise RuntimeError("final sketch solve invalid or drifted")
+        except Exception:
+            degenerate_fallback = True
+            for idx_del in range(len(sk.Constraints) - 1, -1, -1):
+                try:
+                    sk.delConstraint(idx_del)
+                except Exception:
+                    pass
+            sk.Geometry = initial_geoms
+            for i, fl in enumerate(constr_flags):
+                sk.setConstruction(i, fl)
+            c_rolled_back += c_retained
+            c_retained = 0
+            d_rolled_back += d_retained
+            d_retained = 0
+            auxiliary_added = 0
+
     doc.recompute()
-    max_disp_m = _clean_zero(_max_disp_mm() * 1e-3)
-    if apply_intent and (in_constrs or in_dims) and sk.Shape is not None and not sk.Shape.isNull() and sk.Shape.Edges:
+    max_disp_m = 0.0 if degenerate_fallback else _clean_zero(_max_disp_mm() * 1e-3)
+    if (
+        not degenerate_fallback
+        and apply_intent
+        and (in_constrs or in_dims)
+        and sk.Shape is not None
+        and not sk.Shape.isNull()
+        and sk.Shape.Edges
+    ):
         edges_w = list(sk.Shape.Edges)
         wires = [Part.Wire(g) for g in Part.sortEdges(edges_w)] if edges_w else []
     else:
@@ -1833,6 +1908,8 @@ def _build_constrained_sketch_object(
         "dropped_external_relations": int(summary.get("dropped_external_relations") or 0),
         "dropped_unsupported_anchors": int(summary.get("dropped_unsupported_anchors") or 0),
         "auxiliary_added": auxiliary_added,
+        "budget_exceeded": budget_exceeded,
+        "degenerate_fallback": degenerate_fallback,
     }
     return sk, wires, frame, sk_metrics
 
@@ -7754,6 +7831,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 unsupported.add("Part::Sweep:missing_sections_or_spine")
                 return None
             sk_n, sid = _build_profile_sketch_node(secs[0], used_ids)
+            hsk_n: dict[str, Any] | None = None
             if getattr(sp, "TypeId", "") == "Part::Helix":
                 pitch_m = _clean_zero(_qty_mm(sp.Pitch) * 1e-3)
                 height_m = _clean_zero(_qty_mm(sp.Height) * 1e-3)
@@ -7761,14 +7839,31 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 if pitch_m <= 1e-9 or height_m <= 1e-9 or radius_m <= 1e-9:
                     unsupported.add("Part::Sweep:invalid_helix")
                     return None
+                hsk_id = _sanitize_ir_id(f"{sp.Name}_base", used_ids, prefix="hsk")
+                h_pl = _obj_global_placement(sp)
+                hsk_n = {
+                    "id": hsk_id,
+                    "type": "sketch",
+                    "ref": {"datum": "front", "offset": 0.0},
+                    "frame": _frame_from_placement(h_pl),
+                    "sketch_mode": "profile_only",
+                    "profile": [
+                        {
+                            "kind": "circle",
+                            "cx": 0.0,
+                            "cy": 0.0,
+                            "diameter": _clean_zero(radius_m * 2.0),
+                        }
+                    ],
+                }
                 hid = _sanitize_ir_id(sp.Name, used_ids, prefix="hx")
                 sp_n: dict[str, Any] | None = {
                     "id": hid,
                     "type": "helix",
+                    "sketch": hsk_id,
                     "pitch": pitch_m,
                     "height": height_m,
-                    "radius": radius_m,
-                    "left_handed": bool(getattr(sp, "LocalCoord", 0)),
+                    "handedness": "left" if bool(getattr(sp, "LocalCoord", 0)) else "right",
                 }
                 pid: str | None = hid
             else:
@@ -7776,6 +7871,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if sk_n is None or sp_n is None or not sid or not pid:
                 unsupported.add("Part::Sweep:invalid_section_or_spine")
                 return None
+            if hsk_n is not None:
+                nodes.append(hsk_n)
             nodes.append(sp_n)
             nodes.append(sk_n)
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="swp")
