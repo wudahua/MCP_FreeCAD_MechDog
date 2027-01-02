@@ -74,7 +74,7 @@ def _base_surface_extrude_ir(**extrude_extra: Any) -> dict[str, Any]:
 
 def test_crosscad_ir_v145_installed() -> None:
     parts = tuple(int(p) for p in cx.__version__.split(".")[:3])
-    assert parts >= (1, 4, 5), f"expected crosscad-ir>=1.4.5, got {cx.__version__}"
+    assert parts >= (1, 4, 6), f"expected crosscad-ir>=1.4.6, got {cx.__version__}"
 
 
 def test_adapter_l2_promotes_undeclared_vendor_field() -> None:

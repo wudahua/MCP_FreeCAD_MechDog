@@ -1408,6 +1408,56 @@ def freecad_export_ir(
     return [TextContent(type="text", text=text)]
 
 
+@tool
+def freecad_verify_package(
+    ctx: Context,
+    package_dir: str,
+    profile: str | None = None,
+    strict_export: bool = True,
+    strict_intent: bool = True,
+    strict_fields: bool = True,
+    check_dof: bool = True,
+) -> ToolResponse:
+    """Offline verify a crosscad-package/1 directory (schema, SHA-256, intent, fields, DOF)."""
+    import json
+    from .crosscad.package_gate import verify_crosscad_package
+
+    res = verify_crosscad_package(
+        package_dir,
+        profile=profile,
+        strict_export=strict_export,
+        strict_intent=strict_intent,
+        strict_fields=strict_fields,
+        check_dof=check_dof,
+    )
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
+@tool
+def freecad_dof_audit(
+    ctx: Context,
+    target_path: str,
+    exclude_mates: list[str] | None = None,
+    strict: bool = True,
+) -> ToolResponse:
+    """Zero-CAD offline 6-DOF instantaneous constraint and null-space audit for an assembly."""
+    import json
+    from .crosscad.package_gate import audit_crosscad_assembly_dof
+
+    res = audit_crosscad_assembly_dof(
+        target_path,
+        exclude_mates=exclude_mates,
+        strict=strict,
+    )
+    text = json.dumps(res, ensure_ascii=False, indent=2)
+    if not res.get("ok"):
+        return ErrorResponse([TextContent(type="text", text=text)])
+    return [TextContent(type="text", text=text)]
+
+
 def _parametric_reply(res: dict[str, Any]) -> ToolResponse:
     import json
 

@@ -16,6 +16,7 @@ from typing import Any
 from ..headless import classify_kernel_crash, detect_freecadcmd, run_headless
 from .adapter import evaluate
 from .baseline import compare_against_baseline
+from .package_gate import verify_crosscad_package
 
 _WORKER_PATH = Path(__file__).resolve().with_name("_freecad_worker.py")
 
@@ -246,13 +247,32 @@ def replay_handoff_package(
     tier: str = "core_strict",
     approximated: bool = False,
     apply_sketch_intent: bool = True,
+    verify_package_gate: bool = False,
 ) -> dict[str, Any]:
     """Replay a CrossCAD-IR handoff package and compare against its ``baseline.json``."""
     pkg = Path(package_dir).resolve()
+    pv: dict[str, Any] | None = None
+    if verify_package_gate:
+        pv = verify_crosscad_package(
+            pkg,
+            strict_export=True,
+            strict_intent=True,
+            strict_fields=True,
+            check_dof=True,
+        )
+        if not pv["ok"]:
+            return {
+                "package": pkg.name,
+                "ok": False,
+                "native_called": False,
+                "package_verify": pv,
+                "compile": None,
+                "compare": None,
+            }
     manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8-sig"))
-    entry_rel = manifest.get("entry") or manifest.get("ir_file")
+    entry_rel = manifest.get("entry") or manifest.get("assembly") or manifest.get("ir_file")
     if not entry_rel:
-        raise ValueError(f"Package manifest missing entry/ir_file: {pkg}")
+        raise ValueError(f"Package manifest missing entry/assembly/ir_file: {pkg}")
     baseline_rel = manifest.get("baseline_file", "baseline.json")
     expected = json.loads((pkg / baseline_rel).read_text(encoding="utf-8-sig"))
     out_fcstd = Path(out_dir).resolve() / f"{pkg.name}.FCStd"
@@ -265,20 +285,26 @@ def replay_handoff_package(
         apply_sketch_intent=apply_sketch_intent,
     )
     if not compiled.get("ok"):
-        return {
+        result: dict[str, Any] = {
             "package": pkg.name,
             "ok": False,
             "compile": compiled,
             "compare": None,
         }
+        if pv is not None:
+            result["package_verify"] = pv
+        return result
     cmp_res = compare_against_baseline(
         expected, compiled["baseline"], tier=tier, approximated=approximated
     )
     ok_verdicts = ("PASS_CORE_STRICT", "PASS_APPROXIMATED") if (tier == "approximated" or approximated) else ("PASS_CORE_STRICT",)
-    return {
+    out: dict[str, Any] = {
         "package": pkg.name,
         "ok": cmp_res["verdict"] in ok_verdicts,
         "expected": expected,
         "compile": compiled,
         "compare": cmp_res,
     }
+    if pv is not None:
+        out["package_verify"] = pv
+    return out
