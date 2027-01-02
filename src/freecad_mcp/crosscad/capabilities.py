@@ -42,6 +42,7 @@ L3_IMPLEMENTED_PART_NODES: frozenset[str] = frozenset({
     "knit_surface",
     "trim_surface",
     "thicken",
+    "base_brep",
 })
 
 L3_UNIMPLEMENTED_PART_NODES: frozenset[str] = frozenset({

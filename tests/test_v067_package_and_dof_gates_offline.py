@@ -263,7 +263,7 @@ def _write_two_box_assembly_package(root: Path, *, offset_gap_m: float = 0.0) ->
 
 
 def test_v146_apis_and_package_gate_offline() -> None:
-    assert cx.__version__ == "1.4.6"
+    assert cx.__version__ == "1.5.0"
     assert hasattr(cx, "verify_package")
     assert hasattr(cx, "audit_assembly_dof")
     src = Path(package_gate.__file__).read_text(encoding="utf-8")
@@ -288,7 +288,7 @@ def test_build_and_verify_part_package_matches_cli(tmp_path: Path) -> None:
     pv = res["package_verify"]
     assert pv["errors"] == []
     assert pv["warnings"] == []
-    assert pv["crosscad_ir"] == "1.4.6"
+    assert pv["crosscad_ir"] == "1.5.0"
 
     proc = subprocess.run(
         [
@@ -358,7 +358,7 @@ def test_dof_audit_clean_and_inconsistent_and_cli(tmp_path: Path) -> None:
     rep = audit_crosscad_assembly_dof(clean_pkg, strict=True)
     assert rep["ok"] is True, rep
     assert rep["native_called"] is False
-    assert rep["crosscad_ir"] == "1.4.6"
+    assert rep["crosscad_ir"] == "1.5.0"
     assert rep["geometric_inconsistencies"] == []
     assert rep["unresolved_mates"] == []
     assert rep["unsupported_mates"] == []

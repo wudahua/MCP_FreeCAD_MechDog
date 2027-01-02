@@ -82,9 +82,10 @@ def export_fcstd_to_ir(
             "exported_roots": exported_objs,
             "accounted_gap_roots": [],
         }
+    export_profile = "1.5" if str(graph.get("schema_version") or "").startswith("crosscad-ir/1.5") else "1.4"
     ve = cx.verify_export(
         graph,
-        profile="1.4",
+        profile=export_profile,
         source_summary=source_summary,
         strict_intent=True,
         strict_fields=True,

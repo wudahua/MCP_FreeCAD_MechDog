@@ -29,7 +29,7 @@ from .capabilities import (
 )
 
 ADAPTER_NAME = "MCP_FreeCAD_MechDog"
-PROFILES_SUPPORTED: tuple[str, ...] = ("1.4", "1.3", "1.2", "1.1", "1.0")
+PROFILES_SUPPORTED: tuple[str, ...] = ("1.5", "1.4", "1.3", "1.2", "1.1", "1.0")
 CONFORMANCE_LEVEL = "L4"
 
 DATUM_NORMALS: dict[str, tuple[float, float, float]] = {
@@ -239,23 +239,61 @@ def _check_extrude_submodes(
     path: str,
     nid: Any,
     ntype: str,
+    *,
+    is_v15: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fail-closed guard for uncalibrated/unsupported extrude submodes (Phase 8.5 + v0.6.4)."""
+    """Fail-closed guard for uncalibrated/unsupported extrude submodes (Phase 8.5 + v0.6.4 + Profile 1.5)."""
     gaps: list[dict[str, Any]] = []
     if node.get("flip_side_to_cut") is True:
-        gaps.append({
-            "code": "GAP_UNSUPPORTED_SUBMODE",
-            "path": f"{path}.flip_side_to_cut",
-            "node_id": nid,
-            "message": f"{ntype} flip_side_to_cut=true is not yet calibrated in Layer 1 Core/Ext; failing closed.",
-        })
+        if ntype == "surface_extrude" or not is_v15:
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": f"{path}.flip_side_to_cut",
+                "node_id": nid,
+                "message": f"{ntype} flip_side_to_cut=true is not yet calibrated in Layer 1 Core/Ext; failing closed.",
+            })
+        elif node.get("operation") != "cut":
+            gaps.append({
+                "code": "GAP_EXT_PRECONDITION_FAILED",
+                "path": f"{path}.flip_side_to_cut",
+                "node_id": nid,
+                "message": "extrude flip_side_to_cut=true requires operation='cut'.",
+            })
     if node.get("thin") is True:
-        gaps.append({
-            "code": "GAP_UNSUPPORTED_SUBMODE",
-            "path": f"{path}.thin",
-            "node_id": nid,
-            "message": f"{ntype} thin=true (thin-feature extrude) is not supported by FreeCAD L3; failing closed.",
-        })
+        if ntype == "surface_extrude" or not is_v15:
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": f"{path}.thin",
+                "node_id": nid,
+                "message": f"{ntype} thin=true (thin-feature extrude) is not supported by FreeCAD L3; failing closed.",
+            })
+        else:
+            tt = str(node.get("thin_type") or "")
+            t1 = node.get("thin_thickness")
+            t2 = node.get("thin_thickness2")
+            if tt not in ("one_direction", "opposite_direction", "mid_plane", "two_direction"):
+                gaps.append({
+                    "code": "GAP_EXT_PRECONDITION_FAILED",
+                    "path": f"{path}.thin_type",
+                    "node_id": nid,
+                    "message": f"extrude thin=true requires explicit thin_type (got {tt!r}).",
+                })
+            elif not (isinstance(t1, (int, float)) and not isinstance(t1, bool) and float(t1) > 0.0):
+                gaps.append({
+                    "code": "GAP_EXT_PRECONDITION_FAILED",
+                    "path": f"{path}.thin_thickness",
+                    "node_id": nid,
+                    "message": "extrude thin=true requires positive thin_thickness.",
+                })
+            elif tt == "two_direction" and not (
+                isinstance(t2, (int, float)) and not isinstance(t2, bool) and float(t2) > 0.0
+            ):
+                gaps.append({
+                    "code": "GAP_EXT_PRECONDITION_FAILED",
+                    "path": f"{path}.thin_thickness2",
+                    "node_id": nid,
+                    "message": "extrude thin_type='two_direction' requires positive thin_thickness2.",
+                })
     region_anchors = node.get("region_anchors")
     if isinstance(region_anchors, list) and len(region_anchors) > 0:
         if ntype == "surface_extrude":
@@ -293,6 +331,8 @@ def _plan_node(
     node: dict[str, Any],
     nodes_by_id: dict[str, dict[str, Any]],
     basis: str,
+    *,
+    is_v15: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[str]]:
     """Return ``(plan_step, gaps, warnings)`` for a single CrossCAD-IR node."""
     ntype = str(node.get("type") or "")
@@ -311,6 +351,16 @@ def _plan_node(
         return None, gaps, warnings
 
     if ntype in L3_UNIMPLEMENTED_PART_NODES:
+        if ntype == "curve_pattern" and (
+            node.get("alignment") is not None or node.get("offset_curve") is not None
+        ):
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": path,
+                "node_id": nid,
+                "message": "curve_pattern alignment/offset_curve (RFC-004 P1-2b Ext) is not supported by FreeCAD L3; failing closed.",
+            })
+            return None, gaps, warnings
         if ntype == "surface_revolve":
             axis = node.get("axis")
             sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
@@ -393,7 +443,7 @@ def _plan_node(
         return _plan_sketch(node), gaps, warnings
 
     if ntype == "extrude":
-        sub_gaps = _check_extrude_submodes(node, path, nid, ntype)
+        sub_gaps = _check_extrude_submodes(node, path, nid, ntype, is_v15=is_v15)
         if sub_gaps:
             return None, sub_gaps, warnings
         sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
@@ -411,6 +461,19 @@ def _plan_node(
         }
         if isinstance(node.get("depth"), (int, float)):
             step["depth_mm"] = _m_to_mm(node["depth"])
+        if node.get("end2") is not None:
+            step["end2"] = node.get("end2")
+        if isinstance(node.get("depth2"), (int, float)):
+            step["depth2_mm"] = _m_to_mm(node["depth2"])
+        if node.get("thin") is True:
+            step["thin"] = True
+            step["thin_type"] = node.get("thin_type")
+            if isinstance(node.get("thin_thickness"), (int, float)):
+                step["thin_thickness_mm"] = _m_to_mm(node["thin_thickness"])
+            if isinstance(node.get("thin_thickness2"), (int, float)):
+                step["thin_thickness2_mm"] = _m_to_mm(node["thin_thickness2"])
+        if node.get("flip_side_to_cut") is True:
+            step["flip_side_to_cut"] = True
         draft_angle = node.get("draft_angle")
         if (
             isinstance(draft_angle, (int, float))
@@ -531,8 +594,30 @@ def _plan_node(
             "angle_deg": float(node.get("angle_deg", 360.0)),
         }, gaps, warnings
 
+    if ntype in ("sweep", "surface_sweep"):
+        _ta = node.get("twist_angle")
+        if node.get("twist_ctrl") is not None or (
+            isinstance(_ta, (int, float)) and not isinstance(_ta, bool) and abs(float(_ta)) > 1e-12
+        ):
+            gaps.append({
+                "code": "GAP_UNSUPPORTED_SUBMODE",
+                "path": path,
+                "node_id": nid,
+                "message": f"{ntype} twisted sweep (RFC-004 P1-1 Ext) is not supported by FreeCAD L3; failing closed.",
+            })
+            return None, gaps, warnings
+
+    if ntype == "base_brep":
+        return {
+            "node_id": nid,
+            "type": "base_brep",
+            "backend": "PartDesign::Body.BaseFeature",
+            "step_file": node.get("step_file"),
+            "transfer_tier": "hybrid_brep",
+        }, gaps, warnings
+
     if ntype == "surface_extrude":
-        sub_gaps = _check_extrude_submodes(node, path, nid, ntype)
+        sub_gaps = _check_extrude_submodes(node, path, nid, ntype, is_v15=is_v15)
         if sub_gaps:
             return None, sub_gaps, warnings
         sketch_node = nodes_by_id.get(str(node.get("sketch") or ""))
@@ -665,6 +750,7 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
 
     nodes = graph.get("nodes") if isinstance(graph, dict) else None
     basis = str(graph.get("extrude_direction_basis", "sketch_frame")) if isinstance(graph, dict) else "sketch_frame"
+    is_v15 = isinstance(graph, dict) and str(graph.get("schema_version") or "").startswith("crosscad-ir/1.5")
     plan_steps: list[dict[str, Any]] = []
     if isinstance(nodes, list):
         nodes_by_id = {
@@ -675,7 +761,7 @@ def evaluate(graph: Any, *, level: str) -> dict[str, Any]:
         for idx, node in enumerate(nodes):
             if not isinstance(node, dict):
                 continue
-            step, node_gaps, node_warnings = _plan_node(idx, node, nodes_by_id, basis)
+            step, node_gaps, node_warnings = _plan_node(idx, node, nodes_by_id, basis, is_v15=is_v15)
             if step is not None:
                 plan_steps.append(step)
             for g in node_gaps:
