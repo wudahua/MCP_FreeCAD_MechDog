@@ -408,22 +408,32 @@ def _save_doc_no_bak(doc: Any, out_fcstd: str) -> None:
         raise
 
 
-def _edge_adjacent_outward_normals(solid: Part.Shape, edge: Part.Edge) -> list[tuple[float, float, float]]:
+def _edge_adjacent_outward_normals(
+    solid: Part.Shape,
+    edge: Part.Edge,
+    sample_pt: App.Vector | None = None,
+    *,
+    planar_only: bool = False,
+) -> list[tuple[float, float, float]]:
     """Return outward unit normals of faces in ``solid`` adjacent to ``edge``."""
     normals: list[tuple[float, float, float]] = []
     try:
-        u0, u1 = edge.ParameterRange
-        mp = edge.valueAt(0.5 * (u0 + u1))
+        if sample_pt is not None:
+            mp = sample_pt
+        else:
+            u0, u1 = edge.ParameterRange
+            mp = edge.valueAt(0.5 * (u0 + u1))
     except Exception:
         return normals
     for f in solid.Faces:
         try:
             if not any(fe.isSame(edge) for fe in f.Edges):
                 continue
+            if planar_only and "plane" not in type(f.Surface).__name__.lower():
+                continue
             u, v = f.Surface.parameter(mp)
+            # Part.Face.normalAt(u, v) already accounts for Face.Orientation in FreeCAD/OCCT.
             n = f.normalAt(u, v)
-            if getattr(f, "Orientation", "Forward") == "Reversed":
-                n = App.Vector(-n.x, -n.y, -n.z)
             ln = math.sqrt(float(n.x) ** 2 + float(n.y) ** 2 + float(n.z) ** 2)
             if ln > 1e-12:
                 normals.append((float(n.x) / ln, float(n.y) / ln, float(n.z) / ln))
@@ -467,13 +477,25 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
                     want_adj_normals.append(_v_norm((float(rn[0]), float(rn[1]), float(rn[2]))))
         want_full_loop = anchor.get("full_loop") is True
 
-        def _adj_normals_match(edge_obj: Part.Edge) -> bool:
-            if not want_adj_normals:
+        def _adj_normals_match(
+            edge_obj: Part.Edge,
+            sample_pt: App.Vector | None = None,
+            *,
+            required_normals: list[tuple[float, float, float]] | None = None,
+            planar_only: bool = False,
+        ) -> bool:
+            req = want_adj_normals if required_normals is None else required_normals
+            if not req:
                 return True
-            got_normals = _edge_adjacent_outward_normals(solid, edge_obj)
+            got_normals = _edge_adjacent_outward_normals(
+                solid,
+                edge_obj,
+                sample_pt=sample_pt,
+                planar_only=planar_only,
+            )
             if not got_normals:
                 return False
-            for wn in want_adj_normals:
+            for wn in req:
                 if not any(_v_dot(an, wn) >= 0.92 for an in got_normals):
                     return False
             return True
@@ -499,9 +521,10 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
             if want_len_mm is not None:
                 if abs(float(edge.Length) - want_len_mm) > max(0.05, 2e-3 * want_len_mm):
                     continue
-            if not _adj_normals_match(edge):
+            dist, dist_pts, _ = vtx.distToShape(edge)
+            closest_pt = dist_pts[0][1] if dist_pts else None
+            if not _adj_normals_match(edge, sample_pt=closest_pt):
                 continue
-            dist = vtx.distToShape(edge)[0]
             if dist < best_dist:
                 best_dist = dist
                 best_edge = edge
@@ -514,6 +537,10 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
             queue: list[Part.Edge] = [best_edge]
             base_kind = _edge_kind(best_edge)
             base_r = float(best_edge.Curve.Radius) if base_kind == "circle" else None
+            seed_planar = _edge_adjacent_outward_normals(solid, best_edge, planar_only=True)
+            loop_planar_req = [
+                wn for wn in want_adj_normals if any(_v_dot(pn, wn) >= 0.92 for pn in seed_planar)
+            ]
             while queue:
                 cur = queue.pop(0)
                 cur_verts = list(cur.Vertexes)
@@ -537,7 +564,11 @@ def _match_edges(solid: Part.Shape, anchors: list[dict[str, Any]]) -> list[Part.
                     t2 = _edge_tangent_at_vertex(cand, shared_pt)
                     if t1 is None or t2 is None or abs(_v_dot(t1, t2)) < 0.98:
                         continue
-                    if not _adj_normals_match(cand):
+                    if loop_planar_req and not _adj_normals_match(
+                        cand,
+                        required_normals=loop_planar_req,
+                        planar_only=True,
+                    ):
                         continue
                     loop_edges.append(cand)
                     queue.append(cand)
@@ -7154,9 +7185,8 @@ def _edge_anchor_from_edge(
                 else:
                     u0, u1, v0, v1 = f.ParameterRange
                     u, v = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+                # Part.Face.normalAt(u, v) already accounts for Face.Orientation in FreeCAD/OCCT.
                 n_loc = f.normalAt(u, v)
-                if getattr(f, "Orientation", "Forward") == "Reversed":
-                    n_loc = App.Vector(-n_loc.x, -n_loc.y, -n_loc.z)
                 nw = world_pl.Rotation.multVec(App.Vector(float(n_loc.x), float(n_loc.y), float(n_loc.z)))
                 if nw.Length <= 1e-12:
                     continue
@@ -7655,6 +7685,39 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     unsupported: set[str] = set()
     exported_objects: list[str] = []
     warnings: list[str] = []
+
+    body_tip_to_body: dict[str, Any] = {}
+    body_member_to_body: dict[str, Any] = {}
+    for _b in bodies:
+        _b_grp = list(getattr(_b, "Group", []) or [])
+        for _m in _b_grp:
+            if hasattr(_m, "Name"):
+                body_member_to_body[_m.Name] = _b
+        _b_tip = getattr(_b, "Tip", None)
+        if _b_tip is None:
+            for _m in reversed(_b_grp):
+                _mtid = getattr(_m, "TypeId", "")
+                if not _is_ignored_type(_mtid) and _mtid != "Sketcher::SketchObject":
+                    _b_tip = _m
+                    break
+        if _b_tip is not None and hasattr(_b_tip, "Name"):
+            body_tip_to_body[_b_tip.Name] = _b
+
+    _NON_SOLID_NODE_TYPES = (
+        "sketch",
+        "helix",
+        "surface_planar",
+        "surface_offset",
+        "surface_trim",
+        "datum_plane",
+        "datum_axis",
+    )
+
+    def _last_solid_node_id() -> str | None:
+        for _n in reversed(nodes):
+            if _n.get("type") not in _NON_SOLID_NODE_TYPES and _n.get("id") is not None:
+                return str(_n["id"])
+        return None
 
     def _is_non_identity_pl(pl: App.Placement | None) -> bool:
         return pl is not None and (pl.Base.Length > 1e-6 or abs(pl.Rotation.Angle) > 1e-6)
@@ -8183,8 +8246,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         *,
         merge_first_boss: bool = True,
         extra_pl: App.Placement | None = None,
+        record_id: bool = True,
     ) -> str | None:
-        if body.Name in id_map and not _is_non_identity_pl(extra_pl):
+        if record_id and body.Name in id_map and not _is_non_identity_pl(extra_pl):
             return id_map[body.Name]
         body_pl = _obj_global_placement(body)
         if _is_non_identity_pl(extra_pl):
@@ -8216,7 +8280,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 break
         if not feats:
             if has_base and base_id is not None:
-                if not _is_non_identity_pl(extra_pl):
+                if record_id and not _is_non_identity_pl(extra_pl):
                     id_map[body.Name] = base_id
                 return base_id
             return None
@@ -8226,7 +8290,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             merge_first_boss=merge_first_boss,
             initial_has_boss=has_base,
         )
-        if last_fid is not None and not _is_non_identity_pl(extra_pl):
+        if record_id and last_fid is not None and not _is_non_identity_pl(extra_pl):
             id_map[body.Name] = last_fid
         return last_fid
 
@@ -8288,20 +8352,37 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         *,
         is_root: bool,
         parent_pl: App.Placement | None = None,
+        force_emit: bool = False,
     ) -> str | None:
         has_parent_pl = _is_non_identity_pl(parent_pl)
-        if obj.Name in id_map and not has_parent_pl:
+        if not force_emit and obj.Name in id_map and not has_parent_pl:
             return id_map[obj.Name]
 
         def _record_id(fid: str) -> str:
-            if not has_parent_pl:
+            if not has_parent_pl and not force_emit:
                 id_map[obj.Name] = fid
             return fid
 
         tid = getattr(obj, "TypeId", "")
         if tid == "PartDesign::Body":
-            return _export_partdesign_body(obj, merge_first_boss=is_root, extra_pl=parent_pl if has_parent_pl else None)
+            return _export_partdesign_body(
+                obj,
+                merge_first_boss=is_root,
+                extra_pl=parent_pl if has_parent_pl else None,
+                record_id=(not force_emit),
+            )
         if tid in _SUPPORTED_PARTDESIGN_TYPES and tid != "Sketcher::SketchObject":
+            owner_body = body_tip_to_body.get(obj.Name)
+            if owner_body is not None:
+                bid = _export_partdesign_body(
+                    owner_body,
+                    merge_first_boss=is_root,
+                    extra_pl=parent_pl if has_parent_pl else None,
+                    record_id=(not force_emit),
+                )
+                if bid is not None:
+                    return _record_id(bid)
+                return None
             base_deps, chain = _trace_legacy_partdesign_chain(obj)
             if unsupported:
                 return None
@@ -8348,7 +8429,6 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 return None
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="box")
-            id_map[obj.Name] = fid
             b_frame = _frame_from_placement(pl)
             b_sk_n: dict[str, Any] = {
                 "id": sid,
@@ -8370,7 +8450,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "merge_result": is_root,
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Cylinder":
             ang = _qty_mm(getattr(obj, "Angle", 360.0))
             if ang < 359.9:
@@ -8383,7 +8463,6 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 return None
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cyl")
-            id_map[obj.Name] = fid
             c_frame = _frame_from_placement(pl)
             c_sk_n: dict[str, Any] = {
                 "id": sid,
@@ -8405,7 +8484,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "merge_result": is_root,
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Cone":
             ang = _qty_mm(getattr(obj, "Angle", 360.0))
             if ang < 359.9:
@@ -8428,7 +8507,6 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     segs.append({"kind": "line", "x1": _clean_zero(x1), "y1": _clean_zero(y1), "x2": _clean_zero(x2), "y2": _clean_zero(y2)})
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cone")
-            id_map[obj.Name] = fid
             nodes.append({"id": sid, "type": "sketch", "ref": {"datum": "top", "offset": 0.0}, "frame": _frame_from_placement(xz_pl), "profile": segs})
             nodes.append({
                 "id": fid,
@@ -8440,7 +8518,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "merge_result": is_root,
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Sphere":
             r_m = _clean_zero(_qty_mm(obj.Radius) * 1e-3)
             a1, a2, a3 = _qty_mm(obj.Angle1), _qty_mm(obj.Angle2), _qty_mm(obj.Angle3)
@@ -8451,7 +8529,6 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             xz_pl = App.Placement(pl.Base, xz_rot)
             sid = _sanitize_ir_id(f"{obj.Name}_sk", used_ids, prefix="sk")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="sph")
-            id_map[obj.Name] = fid
             nodes.append({
                 "id": sid,
                 "type": "sketch",
@@ -8472,7 +8549,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "merge_result": is_root,
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Extrusion":
             base = getattr(obj, "Base", None)
             extracted = _extract_2d_profile_and_frame(base)
@@ -8810,6 +8887,17 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             b_id = _export_part_obj(base_obj, is_root=False, parent_pl=parent_pl if has_parent_pl else None)
             if not b_id:
                 return None
+            # In _compile_part_shape, fillet/chamfer always operate on active_solid (the most
+            # recent solid-producing node). Re-emit base_obj if a diamond DAG cached it earlier.
+            if _last_solid_node_id() != b_id:
+                b_id = _export_part_obj(
+                    base_obj,
+                    is_root=False,
+                    parent_pl=parent_pl if has_parent_pl else None,
+                    force_emit=True,
+                )
+                if not b_id:
+                    return None
             edge_specs = list(getattr(obj, "Edges", []) or [])
             if not edge_specs:
                 unsupported.add(f"{tid}:no_edges")
@@ -8929,27 +9017,36 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     # Unified mixed-document root discovery (no bodies vs top_geom mutex!)
     all_candidates: list[Any] = list(bodies) + [o for o in top_geom if getattr(o, "TypeId", "") not in _PROFILE_2D_TYPES]
     consumed: set[str] = set()
+
+    def _mark_consumed(dep_obj: Any, consumer_name: str) -> None:
+        dep_name = getattr(dep_obj, "Name", None)
+        if not dep_name or dep_name == consumer_name:
+            return
+        consumed.add(dep_name)
+        owner_b = body_tip_to_body.get(dep_name)
+        if owner_b is not None and owner_b.Name != consumer_name:
+            consumed.add(owner_b.Name)
+
     for o in all_candidates:
         for dep in getattr(o, "OutList", []) or []:
             if dep.Name != o.Name:
-                consumed.add(dep.Name)
+                _mark_consumed(dep, o.Name)
                 # Transitive consumption via Sketch.Support / AttachmentSupport
                 if getattr(dep, "TypeId", "") == "Sketcher::SketchObject":
                     for sup in _sketch_support_objs(dep):
-                        if sup.Name != o.Name:
-                            consumed.add(sup.Name)
+                        _mark_consumed(sup, o.Name)
         for attr in ("Base", "Tool", "BaseFeature", "Source"):
             v = getattr(o, attr, None)
-            if isinstance(v, tuple) and v and v[0] is not None and v[0].Name != o.Name:
-                consumed.add(v[0].Name)
-            elif hasattr(v, "Name") and v.Name != o.Name:
-                consumed.add(v.Name)
+            if isinstance(v, tuple) and v and v[0] is not None:
+                _mark_consumed(v[0], o.Name)
+            elif hasattr(v, "Name"):
+                _mark_consumed(v, o.Name)
         for attr in ("Sources", "Shapes", "Links", "Originals", "Transformations"):
             seq = getattr(o, attr, None)
             if isinstance(seq, list):
                 for item in seq:
-                    if hasattr(item, "Name") and item.Name != o.Name:
-                        consumed.add(item.Name)
+                    if hasattr(item, "Name"):
+                        _mark_consumed(item, o.Name)
 
     roots = [o for o in all_candidates if o.Name not in consumed]
     if not roots:
