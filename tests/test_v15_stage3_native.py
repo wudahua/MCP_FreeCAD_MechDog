@@ -267,3 +267,170 @@ def test_v15_p1_3_hybrid_base_brep_l3_l4_and_sha_guard(tmp_path: Path) -> None:
     g_bad["nodes"][0]["step_sha256"] = "0" * 64
     r_bad = compile_ir_graph(g_bad, tmp_path / "p13_bad.FCStd", package_root=pkg, freecadcmd=cmd)
     assert r_bad["ok"] is False
+
+
+def _build_native_fcstd_for_v15(fc_path: Path, cmd: list[str], body_code: str) -> dict[str, Any]:
+    script = f"""
+import FreeCAD as App, Part, Sketcher, json, math
+doc = App.newDocument("V15Exp")
+{body_code}
+doc.recompute()
+doc.saveAs({str(fc_path)!r})
+shp = target_obj.Shape
+if getattr(shp, "Solids", None):
+    shp = shp.Solids[0]
+bb = shp.optimalBoundingBox()
+com = shp.CenterOfMass
+print("BASE_JSON:" + json.dumps({{
+    "units": "meters",
+    "density_kg_m3": 1000.0,
+    "volume_m3": float(shp.Volume) * 1e-9,
+    "surface_area_m2": float(shp.Area) * 1e-6,
+    "center_of_mass_m": [float(com.x) * 1e-3, float(com.y) * 1e-3, float(com.z) * 1e-3],
+    "tight_bbox_m": {{"min": [float(bb.XMin) * 1e-3, float(bb.YMin) * 1e-3, float(bb.ZMin) * 1e-3],
+                     "max": [float(bb.XMax) * 1e-3, float(bb.YMax) * 1e-3, float(bb.ZMax) * 1e-3]}},
+}}))
+"""
+    run = run_headless(script, 60.0, cmd)
+    assert run.get("success") and fc_path.is_file(), run
+    line = next(ln for ln in (run.get("output") or "").splitlines() if ln.startswith("BASE_JSON:"))
+    return json.loads(line.split("BASE_JSON:", 1)[1])
+
+
+def test_v15_export_roundtrip_virtual_sharp(tmp_path: Path) -> None:
+    import crosscad_ir as cx
+    from freecad_mcp.crosscad.exporter import export_fcstd_to_ir
+
+    cmd = _freecadcmd()
+    fc_path = tmp_path / "exp_vs.FCStd"
+    expected = _build_native_fcstd_for_v15(
+        fc_path,
+        cmd,
+        """
+body = doc.addObject("PartDesign::Body", "Body")
+xy = [o for o in body.Origin.OriginFeatures if o.Role == "XY_Plane"][0]
+sk = body.newObject("Sketcher::SketchObject", "Sketch")
+sk.AttachmentSupport = [(xy, "")]
+sk.MapMode = "FlatFace"
+sk.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(30, 0, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(30, 0, 0), App.Vector(40, 10, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(40, 10, 0), App.Vector(40, 30, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(40, 30, 0), App.Vector(0, 30, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(0, 30, 0), App.Vector(0, 0, 0)), False)
+for i in range(5):
+    sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 5, 1))
+sk.addConstraint(Sketcher.Constraint("Horizontal", 0))
+sk.addConstraint(Sketcher.Constraint("Vertical", 2))
+sk.addConstraint(Sketcher.Constraint("Horizontal", 3))
+sk.addConstraint(Sketcher.Constraint("Vertical", 4))
+pt_idx = sk.addGeometry(Part.Point(App.Vector(40, 0, 0)), True)
+sk.addConstraint(Sketcher.Constraint("PointOnObject", pt_idx, 1, 0))
+sk.addConstraint(Sketcher.Constraint("PointOnObject", pt_idx, 1, 2))
+sk.addConstraint(Sketcher.Constraint("DistanceX", -1, 1, pt_idx, 1, 40.0))
+pad = body.newObject("PartDesign::Pad", "Pad")
+pad.Profile = sk
+pad.Length = 8.0
+target_obj = body
+""",
+    )
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=cmd)
+    assert exp["ok"] is True, exp
+    assert exp["ir"]["schema_version"] == "crosscad-ir/1.5"
+    sk_n = next(n for n in exp["ir"]["nodes"] if n["type"] == "sketch")
+    assert any(
+        isinstance(r, dict) and "virtual_sharp" in r
+        for d in sk_n.get("dimensions", [])
+        for r in d.get("refs", [])
+    ), sk_n
+    assert sk_n["intent_summary"]["dropped_unsupported_anchors"] == 0, sk_n["intent_summary"]
+    rt = compile_ir_graph(exp["ir"], tmp_path / "exp_vs_rt.FCStd", freecadcmd=cmd)
+    assert rt["ok"] is True, rt
+    cmp_res = cx.baseline.compare(expected, rt["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res
+
+
+def test_v15_export_roundtrip_fillet_full_loop_and_adjacent_normals(tmp_path: Path) -> None:
+    import crosscad_ir as cx
+    from freecad_mcp.crosscad.exporter import export_fcstd_to_ir
+
+    cmd = _freecadcmd()
+    fc_path = tmp_path / "exp_loop_fil.FCStd"
+    expected = _build_native_fcstd_for_v15(
+        fc_path,
+        cmd,
+        """
+body = doc.addObject("PartDesign::Body", "Body")
+xy = [o for o in body.Origin.OriginFeatures if o.Role == "XY_Plane"][0]
+sk = body.newObject("Sketcher::SketchObject", "Sketch")
+sk.AttachmentSupport = [(xy, "")]
+sk.MapMode = "FlatFace"
+sk.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 15.0), False)
+pad = body.newObject("PartDesign::Pad", "Pad")
+pad.Profile = sk
+pad.Length = 20.0
+doc.recompute()
+top_edges = [f"Edge{i}" for i, e in enumerate(pad.Shape.Edges, 1) if "circle" in type(e.Curve).__name__.lower() and abs(e.CenterOfMass.z - 20.0) < 0.1]
+assert top_edges
+fil = body.newObject("PartDesign::Fillet", "Fillet")
+fil.Base = (pad, top_edges)
+fil.Radius = 2.0
+target_obj = body
+""",
+    )
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=cmd)
+    assert exp["ok"] is True, exp
+    assert exp["ir"]["schema_version"] == "crosscad-ir/1.5"
+    fil_n = next(n for n in exp["ir"]["nodes"] if n["type"] == "fillet")
+    anc = fil_n["edges"][0]
+    assert anc.get("full_loop") is True, anc
+    assert anc.get("adjacent_normals") == [[0.0, 0.0, 1.0]], anc
+    rt = compile_ir_graph(exp["ir"], tmp_path / "exp_loop_fil_rt.FCStd", freecadcmd=cmd)
+    assert rt["ok"] is True, rt
+    cmp_res = cx.baseline.compare(expected, rt["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res
+
+
+def test_v15_export_roundtrip_two_sided_pad(tmp_path: Path) -> None:
+    import crosscad_ir as cx
+    from freecad_mcp.crosscad.exporter import export_fcstd_to_ir
+
+    cmd = _freecadcmd()
+    fc_path = tmp_path / "exp_twosided.FCStd"
+    expected = _build_native_fcstd_for_v15(
+        fc_path,
+        cmd,
+        """
+body = doc.addObject("PartDesign::Body", "Body")
+xy = [o for o in body.Origin.OriginFeatures if o.Role == "XY_Plane"][0]
+sk = body.newObject("Sketcher::SketchObject", "Sketch")
+sk.AttachmentSupport = [(xy, "")]
+sk.MapMode = "FlatFace"
+sk.addGeometry(Part.LineSegment(App.Vector(-20, -10, 0), App.Vector(20, -10, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(20, -10, 0), App.Vector(20, 10, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(20, 10, 0), App.Vector(-20, 10, 0)), False)
+sk.addGeometry(Part.LineSegment(App.Vector(-20, 10, 0), App.Vector(-20, -10, 0)), False)
+for i in range(4):
+    sk.addConstraint(Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1))
+pad = body.newObject("PartDesign::Pad", "Pad")
+pad.Profile = sk
+if hasattr(pad, "SideType") and "Two sides" in pad.getEnumerationsOfProperty("SideType"):
+    pad.SideType = "Two sides"
+else:
+    pad.Type = "TwoLengths"
+pad.Length = 15.0
+pad.Length2 = 5.0
+target_obj = body
+""",
+    )
+    exp = export_fcstd_to_ir(fc_path, freecadcmd=cmd)
+    assert exp["ok"] is True, exp
+    assert exp["ir"]["schema_version"] == "crosscad-ir/1.5"
+    exts = [n for n in exp["ir"]["nodes"] if n["type"] == "extrude"]
+    assert len(exts) == 1, exts
+    assert abs(exts[0]["depth"] - 0.015) < 1e-9, exts[0]
+    assert exts[0].get("end2") == "blind", exts[0]
+    assert abs(exts[0]["depth2"] - 0.005) < 1e-9, exts[0]
+    rt = compile_ir_graph(exp["ir"], tmp_path / "exp_twosided_rt.FCStd", freecadcmd=cmd)
+    assert rt["ok"] is True, rt
+    cmp_res = cx.baseline.compare(expected, rt["baseline"])
+    assert cmp_res["verdict"] == "PASS_CORE_STRICT", cmp_res

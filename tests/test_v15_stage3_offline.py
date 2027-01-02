@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -130,8 +131,11 @@ def test_v15_p11_twist_sweep_and_p12b_curve_pattern_fail_closed() -> None:
 
 
 def test_v15_70_of_70_conformance_manifest_if_available() -> None:
-    cand = Path(
-        r"C:\Users\Administrator\.gemini\antigravity\brain\102d111a-419d-4111-8753-2f3d0a55f7bd\scratch\CrossCAD-IR-stage3"
+    env_repo = os.environ.get("CROSSCAD_IR_REPO")
+    cand = (
+        Path(env_repo)
+        if env_repo
+        else (Path(__file__).resolve().parents[1] / ".crosscad_cache" / "CrossCAD-IR-main")
     )
     mf_path = cand / "conformance" / "manifest.json"
     if not mf_path.is_file():

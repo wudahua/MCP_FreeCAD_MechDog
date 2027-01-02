@@ -126,7 +126,7 @@ target_obj = body
     exp = export_fcstd_to_ir(fc_path, freecadcmd=COMMAND)
     assert exp["ok"], exp
     assert exp["parametric_mode"] == "generic_native"
-    assert exp["ir"]["schema_version"] == "crosscad-ir/1.4"
+    assert exp["ir"]["schema_version"] in ("crosscad-ir/1.4", "crosscad-ir/1.5")
     rt = compile_ir_graph(exp["ir"], tmp_path / "native_pd_rt.FCStd", freecadcmd=COMMAND)
     assert rt["ok"], rt
     cmp_res = compare_against_baseline(expected, rt["baseline"])
