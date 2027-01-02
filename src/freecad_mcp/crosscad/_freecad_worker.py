@@ -270,20 +270,72 @@ def _build_sketch_wires(
     return closed_wires, frame
 
 
-def _face_from_wires(wires: list[Part.Wire]) -> Part.Face:
+def _faces_from_wires(wires: list[Part.Wire]) -> list[Part.Face]:
+    """Build planar faces from wires, supporting multiple disjoint outer loops and nested holes."""
     if not wires:
         raise ValueError("Cannot create face from empty wire list")
     if len(wires) == 1:
-        return Part.Face(wires[0])
-    # Sort descending by enclosed area and subtract inner wires via boolean cut
-    # so concentric rings work regardless of inner wire winding orientation.
-    ranked = sorted(wires, key=lambda w: abs(Part.Face(w).Area), reverse=True)
-    face = Part.Face(ranked[0])
-    for hw in ranked[1:]:
-        cut = face.cut(Part.Face(hw))
-        if cut.Faces:
-            face = cut.Faces[0] if len(cut.Faces) == 1 else cut
-    return face
+        return [Part.Face(wires[0])]
+    ranked = sorted(
+        [(abs(Part.Face(w).Area), w, Part.Face(w)) for w in wires],
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    n = len(ranked)
+    parent = [-1] * n
+    depth = [0] * n
+    for i in range(n):
+        ai, _, fi = ranked[i]
+        if ai <= 1e-12:
+            continue
+        for j in range(i - 1, -1, -1):
+            fj = ranked[j][2]
+            try:
+                com = fj.common(fi)
+                if com.Area > 0.5 * ai:
+                    parent[i] = j
+                    depth[i] = depth[j] + 1
+                    break
+            except Exception:
+                pass
+    out_faces: list[Part.Face] = []
+    for i in range(n):
+        if depth[i] % 2 != 0:
+            continue
+        cur: Part.Shape = ranked[i][2]
+        for c in range(i + 1, n):
+            if parent[c] == i:
+                cut = cur.cut(ranked[c][2])
+                if cut.Faces:
+                    cur = cut.Faces[0] if len(cut.Faces) == 1 else cut
+        if hasattr(cur, "Faces") and len(cur.Faces) > 1:
+            out_faces.extend(list(cur.Faces))
+        else:
+            out_faces.append(cur)
+    return out_faces
+
+
+def _face_from_wires(wires: list[Part.Wire]) -> Part.Face:
+    faces = _faces_from_wires(wires)
+    return faces[0] if len(faces) == 1 else Part.makeCompound(faces)
+
+
+def _binary_tree_fuse(shapes: list[Part.Shape]) -> Part.Shape:
+    """Fuse shapes using a balanced O(log N) binary tree for faster OCCT booleans."""
+    if not shapes:
+        raise ValueError("Cannot fuse empty shape list")
+    if len(shapes) == 1:
+        return shapes[0]
+    layer = list(shapes)
+    while len(layer) > 1:
+        nxt: list[Part.Shape] = []
+        for i in range(0, len(layer), 2):
+            if i + 1 < len(layer):
+                nxt.append(_solid_clean(layer[i].fuse(layer[i + 1])))
+            else:
+                nxt.append(layer[i])
+        layer = nxt
+    return layer[0]
 
 
 def _ordered_path_wire(wires: list[Part.Wire]) -> Part.Wire:
@@ -2277,7 +2329,7 @@ def _compile_part_shape(
             if has_regions:
                 faces = _select_faces_by_region_anchors(wires, frame, region_anchors, str(nid))
             else:
-                faces = [_face_from_wires(wires)]
+                faces = _faces_from_wires(wires)
             direction = _resolve_extrude_dir(node, nodes_by_id[sk_id], basis)
             neg_direction = (-direction[0], -direction[1], -direction[2])
             op = str(node.get("operation", "boss"))
@@ -2302,22 +2354,37 @@ def _compile_part_shape(
                         ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, depth_mm)))))
                 elif end_cond == "through_all":
                     span = _shape_span(active_solid) * 4.0
-                    slab_start_mm = -0.5
-                    slab_len_mm = span + 1.0
-                    shifted = f.copy()
-                    shifted.translate(_to_vec(_v_scale(direction, -0.5)))
-                    if has_draft:
-                        ext_tools.append(
-                            _build_tapered_single_solid(
-                                Part.Face(shifted.OuterWire) if len(shifted.Wires) == 1 else shifted,
-                                span + 1.0,
-                                direction,
-                                draft_angle_rad,
-                                draft_outward,
-                            )
-                        )
+                    both_sides = bool(node.get("both_sides", False))
+                    if both_sides:
+                        slab_start_mm = -0.5 * span
+                        slab_len_mm = span
+                        if has_draft:
+                            half_span = 0.5 * span
+                            base_f = Part.Face(f.OuterWire) if len(f.Wires) == 1 else f
+                            t_pos = _build_tapered_single_solid(base_f, half_span, direction, draft_angle_rad, draft_outward)
+                            t_neg = _build_tapered_single_solid(base_f, half_span, neg_direction, draft_angle_rad, draft_outward)
+                            ext_tools.append(_solid_clean(t_pos.fuse(t_neg)))
+                        else:
+                            shifted = f.copy()
+                            shifted.translate(_to_vec(_v_scale(direction, -0.5 * span)))
+                            ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span)))))
                     else:
-                        ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0)))))
+                        slab_start_mm = -0.5
+                        slab_len_mm = span + 1.0
+                        shifted = f.copy()
+                        shifted.translate(_to_vec(_v_scale(direction, -0.5)))
+                        if has_draft:
+                            ext_tools.append(
+                                _build_tapered_single_solid(
+                                    Part.Face(shifted.OuterWire) if len(shifted.Wires) == 1 else shifted,
+                                    span + 1.0,
+                                    direction,
+                                    draft_angle_rad,
+                                    draft_outward,
+                                )
+                            )
+                        else:
+                            ext_tools.append(_solid_clean(shifted.extrude(_to_vec(_v_scale(direction, span + 1.0)))))
                 elif end_cond in ("up_to_next", "up_to_surface"):
                     if isinstance(node.get("depth"), (int, float)) and float(node["depth"]) > 0.0:
                         depth_mm = float(node["depth"]) * M_TO_MM
@@ -2384,7 +2451,7 @@ def _compile_part_shape(
             sk_id = str(node["sketch"])
             wires, frame = sketches[sk_id]
             origin_mm, xdir, ydir, _ = frame
-            face = _face_from_wires(wires)
+            faces = _faces_from_wires(wires)
             axis_spec = node["axis"]
             p1 = _local_to_world_mm(float(axis_spec["x1"]), float(axis_spec["y1"]), origin_mm, xdir, ydir)
             p2 = _local_to_world_mm(float(axis_spec["x2"]), float(axis_spec["y2"]), origin_mm, xdir, ydir)
@@ -2396,9 +2463,10 @@ def _compile_part_shape(
                 angle_deg = math.degrees(float(node.get("angle", 2.0 * math.pi)))
             if 359.999 <= abs(angle_deg) <= 360.001:
                 angle_deg = math.copysign(360.0, angle_deg)
-            tool = _solid_clean(face.revolve(p1, axis_dir, angle_deg))
+            rev_tools = [_solid_clean(f.revolve(p1, axis_dir, angle_deg)) for f in faces]
+            tool = _binary_tree_fuse(rev_tools) if len(rev_tools) > 1 else rev_tools[0]
             op = str(node.get("operation", "boss"))
-            feature_tools[nid] = (op, [tool])
+            feature_tools[nid] = (op, rev_tools)
             if op == "boss":
                 bodies[nid] = tool
                 if active_solid is None or bool(node.get("merge_result", True)) is False:
@@ -2453,16 +2521,27 @@ def _compile_part_shape(
                 op, seed_tools = feature_tools[feat_id]
                 last_op = op
                 combined_tools.extend(seed_tools)
+                new_tools: list[Part.Shape] = []
                 for k in range(1, count):
                     ang = k * step_deg
                     for st in seed_tools:
                         inst = st.copy()
                         inst.rotate(ax_pt, ax_dir, ang)
                         combined_tools.append(inst)
+                        new_tools.append(inst)
+                if new_tools:
+                    try:
+                        merged = _binary_tree_fuse(new_tools) if len(new_tools) > 1 else new_tools[0]
                         if op == "cut":
-                            active_solid = _solid_clean(active_solid.cut(inst))
+                            active_solid = _solid_clean(active_solid.cut(merged))
                         else:
-                            active_solid = _solid_clean(active_solid.fuse(inst))
+                            active_solid = _solid_clean(active_solid.fuse(merged))
+                    except Exception:
+                        for inst in new_tools:
+                            if op == "cut":
+                                active_solid = _solid_clean(active_solid.cut(inst))
+                            else:
+                                active_solid = _solid_clean(active_solid.fuse(inst))
             feature_tools[nid] = (last_op, combined_tools)
             bodies[nid] = active_solid
 
@@ -2500,12 +2579,16 @@ def _compile_part_shape(
             sk_id = str(node["sketch"])
             wires, frame = sketches[sk_id]
             _, _, _, normal = frame
-            face = _face_from_wires(wires)
-            u0, u1, v0, v1 = face.ParameterRange
-            fn = face.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
-            if _v_dot((fn.x, fn.y, fn.z), normal) < 0.0:
-                face.reverse()
-            surfaces[nid] = (face, normal)
+            faces = _faces_from_wires(wires)
+            oriented_faces: list[Part.Face] = []
+            for f in faces:
+                u0, u1, v0, v1 = f.ParameterRange
+                fn = f.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                if _v_dot((fn.x, fn.y, fn.z), normal) < 0.0:
+                    f.reverse()
+                oriented_faces.append(f)
+            surf_shape = oriented_faces[0] if len(oriented_faces) == 1 else Part.makeCompound(oriented_faces)
+            surfaces[nid] = (surf_shape, normal)
             last_surface_id = nid
 
         elif ntype == "surface_extrude":
@@ -2551,7 +2634,14 @@ def _compile_part_shape(
             prof_wires, _ = sketches[sk_id]
             path_wires, _ = sketches[path_id]
             path_wire = _ordered_path_wire(path_wires)
-            shell = path_wire.makePipeShell(prof_wires, False, True)
+            ori = str(node.get("orientation") or "").strip().lower()
+            if ori in ("keep_normal_constant", "fixed", "constant_normal"):
+                frenet = False
+            elif ori in ("follow_path", "frenet"):
+                frenet = True
+            else:
+                frenet = bool(node.get("frenet", True))
+            shell = path_wire.makePipeShell(prof_wires, False, frenet)
             surfaces[nid] = (shell, (0.0, 0.0, 1.0))
             last_surface_id = nid
 
@@ -2732,7 +2822,13 @@ def _compile_part_shape(
             prof_wires, _ = sketches[sk_id]
             path_wires, _ = sketches[path_id]
             path_wire = _ordered_path_wire(path_wires)
-            frenet = bool(node.get("frenet", True))
+            ori = str(node.get("orientation") or "").strip().lower()
+            if ori in ("keep_normal_constant", "fixed", "constant_normal"):
+                frenet = False
+            elif ori in ("follow_path", "frenet"):
+                frenet = True
+            else:
+                frenet = bool(node.get("frenet", True))
             if len(prof_wires) == 1:
                 tool = _solid_clean(path_wire.makePipeShell([prof_wires[0]], True, frenet))
             else:
@@ -2815,16 +2911,27 @@ def _compile_part_shape(
                 f_op, seed_tools = feature_tools[fid]
                 last_op = f_op
                 combined_tools.extend(seed_tools)
+                new_tools: list[Part.Shape] = []
                 for k in range(1, count):
                     offset_v = _to_vec(_v_scale(d_vec, k * spacing_mm))
                     for st in seed_tools:
                         inst = st.copy()
                         inst.translate(offset_v)
                         combined_tools.append(inst)
+                        new_tools.append(inst)
+                if new_tools:
+                    try:
+                        merged = _binary_tree_fuse(new_tools) if len(new_tools) > 1 else new_tools[0]
                         if f_op == "cut":
-                            active_solid = _solid_clean(active_solid.cut(inst))
+                            active_solid = _solid_clean(active_solid.cut(merged))
                         else:
-                            active_solid = _solid_clean(active_solid.fuse(inst))
+                            active_solid = _solid_clean(active_solid.fuse(merged))
+                    except Exception:
+                        for inst in new_tools:
+                            if f_op == "cut":
+                                active_solid = _solid_clean(active_solid.cut(inst))
+                            else:
+                                active_solid = _solid_clean(active_solid.fuse(inst))
             feature_tools[nid] = (last_op, combined_tools)
             bodies[nid] = active_solid
 
@@ -6929,6 +7036,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     exported_objects: list[str] = []
     warnings: list[str] = []
 
+    def _is_non_identity_pl(pl: App.Placement | None) -> bool:
+        return pl is not None and (pl.Base.Length > 1e-6 or abs(pl.Rotation.Angle) > 1e-6)
+
     def _emit_sketch_and_feature(
         src_sk: Any,
         feat_builder: Any,
@@ -6939,7 +7049,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         if sk_node is None or sid is None:
             unsupported.add(f"empty_sketch:{getattr(src_sk, 'Name', 'unknown')}")
             return None
-        if extra_pl is not None and (extra_pl.Base.Length > 1e-6 or abs(extra_pl.Rotation.Angle) > 1e-6):
+        if _is_non_identity_pl(extra_pl):
             sk_node["frame"] = _apply_placement_to_frame(sk_node["frame"], extra_pl)
         fnode = feat_builder(sid)
         if fnode is None:
@@ -7112,9 +7222,11 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     exported_objects.append(feat.Name)
                     continue
 
+                both_sides_flag = False
                 if ftype == "ThroughAll":
                     end_mode = "through_all"
                     depth_m: float | None = None
+                    both_sides_flag = bool(midplane)
                 elif ftype == "UpToFirst":
                     end_mode = "up_to_next"
                     depth_m = None
@@ -7152,7 +7264,14 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     unsupported.add(f"{ftid}:{ftype}")
                     continue
 
-                def _mk_ext(sid: str, _end: str = end_mode, _dm: float | None = depth_m, _rv: bool = rev_flag, _first: bool = is_first_boss) -> dict[str, Any]:
+                def _mk_ext(
+                    sid: str,
+                    _end: str = end_mode,
+                    _dm: float | None = depth_m,
+                    _rv: bool = rev_flag,
+                    _first: bool = is_first_boss,
+                    _bs: bool = both_sides_flag,
+                ) -> dict[str, Any]:
                     fid = _sanitize_ir_id(feat.Name, used_ids, prefix="ext")
                     node: dict[str, Any] = {
                         "id": fid,
@@ -7162,6 +7281,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         "end": _end,
                         "reversed": _rv,
                     }
+                    if _bs:
+                        node["both_sides"] = True
                     if _dm is not None:
                         node["depth"] = _clean_zero(_dm)
                     if op == "boss" and _first:
@@ -7412,17 +7533,24 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 exported_objects.append(feat.Name)
         return last_fid
 
-    def _export_partdesign_body(body: Any, *, merge_first_boss: bool = True) -> str | None:
-        if body.Name in id_map:
+    def _export_partdesign_body(
+        body: Any,
+        *,
+        merge_first_boss: bool = True,
+        extra_pl: App.Placement | None = None,
+    ) -> str | None:
+        if body.Name in id_map and not _is_non_identity_pl(extra_pl):
             return id_map[body.Name]
         body_pl = _obj_global_placement(body)
+        if _is_non_identity_pl(extra_pl):
+            body_pl = extra_pl.multiply(body_pl)
         bf = getattr(body, "BaseFeature", None)
         has_base = False
         base_id: str | None = None
         if bf is not None:
             bftid = getattr(bf, "TypeId", "")
             if bftid in _SUPPORTED_PART_TYPES or bftid == "PartDesign::Body":
-                base_id = _export_part_obj(bf, is_root=merge_first_boss)
+                base_id = _export_part_obj(bf, is_root=merge_first_boss, parent_pl=extra_pl)
                 if base_id is None:
                     return None
                 has_base = True
@@ -7443,7 +7571,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 break
         if not feats:
             if has_base and base_id is not None:
-                id_map[body.Name] = base_id
+                if not _is_non_identity_pl(extra_pl):
+                    id_map[body.Name] = base_id
                 return base_id
             return None
         last_fid = _export_partdesign_chain(
@@ -7452,7 +7581,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             merge_first_boss=merge_first_boss,
             initial_has_boss=has_base,
         )
-        if last_fid is not None:
+        if last_fid is not None and not _is_non_identity_pl(extra_pl):
             id_map[body.Name] = last_fid
         return last_fid
 
@@ -7509,25 +7638,41 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         _visit(root_feat)
         return base_deps, ordered
 
-    def _export_part_obj(obj: Any, *, is_root: bool) -> str | None:
-        if obj.Name in id_map:
+    def _export_part_obj(
+        obj: Any,
+        *,
+        is_root: bool,
+        parent_pl: App.Placement | None = None,
+    ) -> str | None:
+        has_parent_pl = _is_non_identity_pl(parent_pl)
+        if obj.Name in id_map and not has_parent_pl:
             return id_map[obj.Name]
+
+        def _record_id(fid: str) -> str:
+            if not has_parent_pl:
+                id_map[obj.Name] = fid
+            return fid
+
         tid = getattr(obj, "TypeId", "")
         if tid == "PartDesign::Body":
-            return _export_partdesign_body(obj, merge_first_boss=is_root)
+            return _export_partdesign_body(obj, merge_first_boss=is_root, extra_pl=parent_pl if has_parent_pl else None)
         if tid in _SUPPORTED_PARTDESIGN_TYPES and tid != "Sketcher::SketchObject":
             base_deps, chain = _trace_legacy_partdesign_chain(obj)
             if unsupported:
                 return None
             has_base_solid = False
             for bdep in base_deps:
-                bid = _export_part_obj(bdep, is_root=(is_root and len(base_deps) == 1))
+                bid = _export_part_obj(
+                    bdep,
+                    is_root=(is_root and len(base_deps) == 1),
+                    parent_pl=parent_pl if has_parent_pl else None,
+                )
                 if bid is None:
                     return None
                 has_base_solid = True
             return _export_partdesign_chain(
                 chain,
-                body_pl=None,
+                body_pl=parent_pl if has_parent_pl else None,
                 merge_first_boss=is_root,
                 initial_has_boss=has_base_solid,
             )
@@ -7536,9 +7681,10 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if sk_n is None or sid is None:
                 unsupported.add(f"empty_sketch:{obj.Name}")
                 return None
-            id_map[obj.Name] = sid
+            if has_parent_pl:
+                sk_n["frame"] = _apply_placement_to_frame(sk_n["frame"], parent_pl)
             nodes.append(sk_n)
-            return sid
+            return _record_id(sid)
         if tid not in _SUPPORTED_PART_TYPES:
             if _is_dead_brep_obj(obj):
                 unsupported.add(f"dead_brep:{tid}")
@@ -7546,6 +7692,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 unsupported.add(tid)
             return None
         pl = _obj_global_placement(obj)
+        if has_parent_pl:
+            pl = parent_pl.multiply(pl)
         if tid == "Part::Box":
             l_m = _clean_zero(_qty_mm(obj.Length) * 1e-3)
             w_m = _clean_zero(_qty_mm(obj.Width) * 1e-3)
@@ -7701,9 +7849,11 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                         rev_flag = not rev_flag
             ext_local_pl = getattr(obj, "Placement", App.Placement())
             extra_pl: App.Placement | None = None
-            if ext_local_pl.Base.Length > 1e-6 or abs(ext_local_pl.Rotation.Angle) > 1e-6:
-                parent_pl = pl.multiply(ext_local_pl.inverse())
-                extra_pl = pl.multiply(parent_pl.inverse())
+            if _is_non_identity_pl(ext_local_pl):
+                ext_parent_pl = pl.multiply(ext_local_pl.inverse())
+                extra_pl = pl.multiply(ext_parent_pl.inverse())
+            elif has_parent_pl:
+                extra_pl = parent_pl
             solid_flag = bool(getattr(obj, "Solid", False))
             # Handle symmetric / single-sided / asymmetric two-length extrusions
             if is_sym and len_fwd > 1e-9:
@@ -7817,12 +7967,11 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     "angle": _clean_zero(math.radians(ang_deg)),
                     "merge_result": is_root,
                 }
-            rid = _emit_sketch_and_feature(src, _mk_prev)
+            rid = _emit_sketch_and_feature(src, _mk_prev, extra_pl=parent_pl if has_parent_pl else None)
             if not rid:
                 return None
-            id_map[obj.Name] = rid
             exported_objects.append(obj.Name)
-            return rid
+            return _record_id(rid)
         if tid == "Part::Sweep":
             secs = list(getattr(obj, "Sections", []) or [])
             sp_ref = getattr(obj, "Spine", None)
@@ -7831,6 +7980,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 unsupported.add("Part::Sweep:missing_sections_or_spine")
                 return None
             sk_n, sid = _build_profile_sketch_node(secs[0], used_ids)
+            if sk_n is not None and has_parent_pl:
+                sk_n["frame"] = _apply_placement_to_frame(sk_n["frame"], parent_pl)
             hsk_n: dict[str, Any] | None = None
             if getattr(sp, "TypeId", "") == "Part::Helix":
                 pitch_m = _clean_zero(_qty_mm(sp.Pitch) * 1e-3)
@@ -7841,6 +7992,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     return None
                 hsk_id = _sanitize_ir_id(f"{sp.Name}_base", used_ids, prefix="hsk")
                 h_pl = _obj_global_placement(sp)
+                if has_parent_pl:
+                    h_pl = parent_pl.multiply(h_pl)
                 hsk_n = {
                     "id": hsk_id,
                     "type": "sketch",
@@ -7857,17 +8010,21 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     ],
                 }
                 hid = _sanitize_ir_id(sp.Name, used_ids, prefix="hx")
+                _lc = getattr(sp, "LocalCoord", 0)
+                _is_left = (_lc == 1) if isinstance(_lc, int) else ("left" in str(_lc).lower())
                 sp_n: dict[str, Any] | None = {
                     "id": hid,
                     "type": "helix",
                     "sketch": hsk_id,
                     "pitch": pitch_m,
                     "height": height_m,
-                    "handedness": "left" if bool(getattr(sp, "LocalCoord", 0)) else "right",
+                    "handedness": "left" if _is_left else "right",
                 }
                 pid: str | None = hid
             else:
                 sp_n, pid = _build_profile_sketch_node(sp, used_ids, prefix="sp")
+                if sp_n is not None and has_parent_pl:
+                    sp_n["frame"] = _apply_placement_to_frame(sp_n["frame"], parent_pl)
             if sk_n is None or sp_n is None or not sid or not pid:
                 unsupported.add("Part::Sweep:invalid_section_or_spine")
                 return None
@@ -7876,17 +8033,19 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             nodes.append(sp_n)
             nodes.append(sk_n)
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="swp")
-            id_map[obj.Name] = fid
             solid_flag = bool(getattr(obj, "Solid", False))
-            nodes.append({
+            swp_node: dict[str, Any] = {
                 "id": fid,
                 "type": "sweep" if solid_flag else "surface_sweep",
                 "sketch": sid,
                 "path": pid,
                 **({"merge_result": is_root} if solid_flag else {}),
-            })
+            }
+            if bool(getattr(obj, "Frenet", True)) is False:
+                swp_node["orientation"] = "keep_normal_constant"
+            nodes.append(swp_node)
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Loft":
             if not bool(getattr(obj, "Solid", False)):
                 unsupported.add("Part::Loft:open_surface")
@@ -7896,6 +8055,8 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             for s in secs:
                 sk_n, sid = _build_profile_sketch_node(s, used_ids)
                 if sk_n is not None and sid is not None:
+                    if has_parent_pl:
+                        sk_n["frame"] = _apply_placement_to_frame(sk_n["frame"], parent_pl)
                     built_sks.append((sk_n, sid))
             if len(built_sks) < 2:
                 unsupported.add("Part::Loft:need_two_sections")
@@ -7903,10 +8064,9 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             for sk_n, _ in built_sks:
                 nodes.append(sk_n)
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="loft")
-            id_map[obj.Name] = fid
             nodes.append({"id": fid, "type": "loft", "profiles": [s for _, s in built_sks], "merge_result": is_root})
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Thickness":
             fref = getattr(obj, "Faces", None)
             if not (isinstance(fref, tuple) and len(fref) == 2 and fref[0] is not None):
@@ -7916,43 +8076,45 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if t_m <= 1e-9:
                 unsupported.add("Part::Thickness:non_positive_thickness")
                 return None
-            b_id = _export_part_obj(fref[0], is_root=False)
+            b_id = _export_part_obj(fref[0], is_root=False, parent_pl=parent_pl if has_parent_pl else None)
             if not b_id:
                 return None
-            anchors = _face_anchors_from_base(fref[0], list(fref[1] or []))
+            anchors = _face_anchors_from_base(fref[0], list(fref[1] or []), body_pl=parent_pl if has_parent_pl else None)
             if not anchors:
                 unsupported.add("Part::Thickness:no_faces")
                 return None
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="shl")
-            id_map[obj.Name] = fid
             nodes.append({"id": fid, "type": "shell", "thickness": _clean_zero(t_m), "remove_faces": anchors})
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Compound":
             links = list(getattr(obj, "Links", []) or [])
             if not links or all(_is_dead_brep_obj(lnk) for lnk in links):
                 unsupported.add("dead_brep:Part::Compound")
                 return None
-            l_ids = [_export_part_obj(lnk, is_root=(len(links) == 1 and is_root)) for lnk in links]
+            own_pl = getattr(obj, "Placement", None) or App.Placement()
+            child_pl = (parent_pl or App.Placement()).multiply(own_pl)
+            c_pl_arg = child_pl if _is_non_identity_pl(child_pl) else None
+            l_ids = [_export_part_obj(lnk, is_root=(len(links) == 1 and is_root), parent_pl=c_pl_arg) for lnk in links]
             l_ids_ok = [x for x in l_ids if x]
             if not l_ids_ok:
                 return None
             if len(l_ids_ok) == 1:
-                id_map[obj.Name] = l_ids_ok[0]
-                return l_ids_ok[0]
+                return _record_id(l_ids_ok[0])
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cmb")
-            id_map[obj.Name] = fid
             nodes.append({"id": fid, "type": "combine", "combine_type": "add", "main_body": l_ids_ok[0], "tool_bodies": l_ids_ok[1:]})
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid in ("Part::Cut", "Part::Fuse", "Part::Common"):
-            b_id = _export_part_obj(obj.Base, is_root=False)
-            t_id = _export_part_obj(obj.Tool, is_root=False)
+            own_pl = getattr(obj, "Placement", None) or App.Placement()
+            child_pl = (parent_pl or App.Placement()).multiply(own_pl)
+            c_pl_arg = child_pl if _is_non_identity_pl(child_pl) else None
+            b_id = _export_part_obj(obj.Base, is_root=False, parent_pl=c_pl_arg)
+            t_id = _export_part_obj(obj.Tool, is_root=False, parent_pl=c_pl_arg)
             if not b_id or not t_id:
                 return None
             ctype = "subtract" if tid == "Part::Cut" else ("add" if tid == "Part::Fuse" else "common")
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cmb")
-            id_map[obj.Name] = fid
             nodes.append({
                 "id": fid,
                 "type": "combine",
@@ -7961,18 +8123,20 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "tool_bodies": [t_id],
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid in ("Part::MultiFuse", "Part::MultiCommon"):
             shapes = list(getattr(obj, "Shapes", []) or [])
             if len(shapes) < 2:
                 unsupported.add(f"{tid}:lt_2_shapes")
                 return None
-            s_ids = [_export_part_obj(s, is_root=False) for s in shapes]
+            own_pl = getattr(obj, "Placement", None) or App.Placement()
+            child_pl = (parent_pl or App.Placement()).multiply(own_pl)
+            c_pl_arg = child_pl if _is_non_identity_pl(child_pl) else None
+            s_ids = [_export_part_obj(s, is_root=False, parent_pl=c_pl_arg) for s in shapes]
             if any(not s for s in s_ids):
                 return None
             ctype = "add" if tid == "Part::MultiFuse" else "common"
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="cmb")
-            id_map[obj.Name] = fid
             nodes.append({
                 "id": fid,
                 "type": "combine",
@@ -7981,20 +8145,20 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "tool_bodies": s_ids[1:],
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid in ("Part::Fillet", "Part::Chamfer"):
             base_obj = getattr(obj, "Base", None)
             if base_obj is None:
                 unsupported.add(f"{tid}:no_base")
                 return None
-            b_id = _export_part_obj(base_obj, is_root=False)
+            b_id = _export_part_obj(base_obj, is_root=False, parent_pl=parent_pl if has_parent_pl else None)
             if not b_id:
                 return None
             edge_specs = list(getattr(obj, "Edges", []) or [])
             if not edge_specs:
                 unsupported.add(f"{tid}:no_edges")
                 return None
-            base_pl = App.Placement()
+            base_pl = parent_pl if has_parent_pl else App.Placement()
             anchors = []
             r1s, r2s = [], []
             for eidx, r1, r2 in edge_specs:
@@ -8006,7 +8170,6 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 unsupported.add(f"{tid}:unmatched_edges")
                 return None
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="fil" if tid == "Part::Fillet" else "chm")
-            id_map[obj.Name] = fid
             if tid == "Part::Fillet":
                 all_eq = all(abs(a - r1s[0]) < 1e-6 and abs(b - r1s[0]) < 1e-6 for a, b in zip(r1s, r2s))
                 if all_eq:
@@ -8025,18 +8188,19 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     cn["distance2"] = _clean_zero(r2s[0] * 1e-3)
                 nodes.append(cn)
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Face":
             srcs = list(getattr(obj, "Sources", []) or [])
             if len(srcs) == 1:
                 sk_n, sid = _build_profile_sketch_node(srcs[0], used_ids)
                 if sk_n is not None and sid is not None:
+                    if has_parent_pl:
+                        sk_n["frame"] = _apply_placement_to_frame(sk_n["frame"], parent_pl)
                     nodes.append(sk_n)
                     fid = _sanitize_ir_id(obj.Name, used_ids, prefix="sf")
-                    id_map[obj.Name] = fid
                     nodes.append({"id": fid, "type": "surface_planar", "sketch": sid})
                     exported_objects.append(obj.Name)
-                    return fid
+                    return _record_id(fid)
             unsupported.add("Part::Face:non_sketch")
             return None
         if tid == "Part::Offset":
@@ -8048,11 +8212,10 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
             if abs(val_mm) <= 1e-6:
                 unsupported.add("Part::Offset:zero_value")
                 return None
-            s_id = _export_part_obj(src, is_root=False)
+            s_id = _export_part_obj(src, is_root=False, parent_pl=parent_pl if has_parent_pl else None)
             if not s_id:
                 return None
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="off")
-            id_map[obj.Name] = fid
             if bool(getattr(obj, "Fill", False)):
                 nodes.append({
                     "id": fid,
@@ -8071,23 +8234,25 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                     "closed": False,
                 })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         if tid == "Part::Mirroring":
             src = getattr(obj, "Source", None)
             if src is None:
                 unsupported.add("Part::Mirroring:no_source")
                 return None
-            s_id = _export_part_obj(src, is_root=False)
+            s_id = _export_part_obj(src, is_root=False, parent_pl=parent_pl if has_parent_pl else None)
             if not s_id:
                 return None
             nv = getattr(obj, "Normal", App.Vector(1, 0, 0))
             bp = getattr(obj, "Base", App.Vector(0, 0, 0))
+            if has_parent_pl:
+                nv = parent_pl.Rotation.multVec(nv)
+                bp = parent_pl.multVec(bp)
             ax_vals = [abs(float(nv.x)), abs(float(nv.y)), abs(float(nv.z))]
             mi = max(range(3), key=lambda i: ax_vals[i])
             dname = ("right", "top", "front")[mi]
             off_m = [float(bp.x), float(bp.y), float(bp.z)][mi] * 1e-3
             fid = _sanitize_ir_id(obj.Name, used_ids, prefix="mir")
-            id_map[obj.Name] = fid
             nodes.append({
                 "id": fid,
                 "type": "mirror_body",
@@ -8096,7 +8261,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
                 "merge_solids": False,
             })
             exported_objects.append(obj.Name)
-            return fid
+            return _record_id(fid)
         unsupported.add(tid)
         return None
 
@@ -8132,6 +8297,7 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
     has_non_dead_root = any(not _is_dead_brep_obj(r) for r in roots)
     skipped_dead_roots: list[str] = []
     exported_roots: list[str] = []
+    exported_root_ids: list[str] = []
     for r in roots:
         if has_non_dead_root and _is_dead_brep_obj(r):
             warnings.append(f"skipped_dead_brep_root:{r.Name}")
@@ -8140,6 +8306,17 @@ def _export_generic_native_doc(doc: Any) -> dict[str, Any]:
         rid = _export_part_obj(r, is_root=(len(roots) == 1))
         if rid is not None:
             exported_roots.append(r.Name)
+            exported_root_ids.append(rid)
+
+    if not unsupported and len(exported_root_ids) > 1:
+        union_id = _sanitize_ir_id("roots_union", used_ids, prefix="cmb")
+        nodes.append({
+            "id": union_id,
+            "type": "combine",
+            "combine_type": "add",
+            "main_body": exported_root_ids[0],
+            "tool_bodies": exported_root_ids[1:],
+        })
 
     if unsupported:
         return {

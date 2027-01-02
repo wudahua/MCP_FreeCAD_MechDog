@@ -4,7 +4,7 @@
 >
 > 详见 [FORK.md](FORK.md)（上游基线与合规边界）与 [AGENTS.md](AGENTS.md)（`CrossCAD-IR §7.2` 异步协同协议）。
 
-### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.6.7` · 锁 `crosscad-ir v1.4.6`）
+### CrossCAD-IR `L0–L4` 与结构化参数化建模（`v0.6.8` · 锁 `crosscad-ir v1.4.6`）
 
 - **离线 `L1/L2` 黑盒适配器**（`58/58` 冻结样件，严禁导入 FreeCAD，必报 `native_called: false`，已在 `CrossCAD-IR` PR #100 置 `✅`）：
   ```bash
